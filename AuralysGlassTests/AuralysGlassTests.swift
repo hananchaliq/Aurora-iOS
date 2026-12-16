@@ -412,10 +412,23 @@ final class AuroraTests: XCTestCase {
     func testLiquidLoupePhysicsCancelActiveTouchClearsHover() {
         let physics = LiquidLoupePhysics(initialTabIndex: 0)
         physics.updateTrackWidth(360)
+        XCTAssertFalse(physics.wantsLoupeRender)
+        // Pressing the Mini-Player must NOT wake Metal Loupe (keeps 0% Metal cost during scroll & mini interaction)
+        physics.setMiniPlayerPressed(true)
+        XCTAssertFalse(physics.wantsLoupeRender)
+        physics.setMiniPlayerPressed(false)
+
         physics.handleDragChanged(localX: 135) { _ in }
         XCTAssertNotNil(physics.hoveredIndex)
+        XCTAssertTrue(physics.wantsLoupeRender)
         physics.cancelActiveTouch()
         XCTAssertNil(physics.hoveredIndex)
+        // Without morph inflation, cancelling touch settles wantsLoupeRender back to false immediately
+        XCTAssertFalse(physics.wantsLoupeRender)
+
+        // External tab switch activates flightBoost -> wantsLoupeRender == true
+        physics.syncExternalTabSelection(2)
+        XCTAssertTrue(physics.wantsLoupeRender)
     }
 
     func testLiquidDockUniformsStructAlignment() {

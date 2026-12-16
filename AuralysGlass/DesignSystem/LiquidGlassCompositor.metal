@@ -9,7 +9,7 @@ struct LiquidDockUniforms {
     float4 loupeGeom;     // x: cx, y: cy, z: scaleX, w: scaleY
     float4 opticsA;       // x: refraction, y: chromatic, z: bezelPercent, w: morph
     float4 opticsB;       // x: tintOpacity (0..1), y: saturation (e.g. 2.2), z: overLight (0 or 1), w: blurAxis (0=H, 1=V)
-    float4 touchRipple;   // x: touchX_pt, y: touchY_pt, z: rippleProgress (0..1), w: pressEnergy (0..1)
+    float4 reserved;      // 16-byte alignment padding (keeps 112-byte uniform layout)
 };
 
 struct VertexOut {
@@ -244,22 +244,6 @@ fragment half4 dockBackdropAndCompositeFragment(
     // Composite Layer 2 (premultiplied SwiftUI icons, labels, resting pill, mini-player controls)
     // strictly inside the glass pills so nothing can ever bleed outside the capsules.
     if (pillMask > 0.01) {
-        // Interactive GPU Finger-Touch Liquid Ripple & Caustic Specular Sheen (0 cost at rest!)
-        float rippleEnergy = clamp(uniforms.touchRipple.w, 0.0, 1.0);
-        if (rippleEnergy > 0.002) {
-            float2 touchPt = uniforms.touchRipple.xy;
-            float prog = clamp(uniforms.touchRipple.z, 0.0, 1.0);
-            float dist = length(pt - touchPt);
-            float ringRadius = 12.0 + prog * 112.0;
-            float ringWidth = 22.0 + prog * 14.0;
-            float ringDist = abs(dist - ringRadius);
-            float ringWave = exp(-(ringDist * ringDist) / max(ringWidth * ringWidth * 0.45, 1.0));
-            float contactGlow = exp(-(dist * dist) / 1450.0) * (1.0 - prog * 0.55);
-            float caustic = (ringWave * 0.34 + contactGlow * 0.24) * rippleEnergy * (1.0 - prog * 0.65);
-            float3 prismTint = mix(float3(1.0, 1.0, 1.0), float3(0.45, 0.88, 1.0), clamp(ringWave * 0.65, 0.0, 1.0));
-            outRGB = clamp(outRGB + prismTint * caustic * pillMask, 0.0, 1.0);
-        }
-
         float4 fg = float4(foregroundTex.sample(linSampler, in.uv));
         float3 fgComposited = fg.rgb + outRGB * (1.0 - fg.a);
         outRGB = mix(outRGB, fgComposited, pillMask);
@@ -300,31 +284,13 @@ fragment half4 liquidLoupePresentFragment(
 
     float2 stripSize = max(uniforms.stripAndBlur.xy, float2(1.0));
     float2 pt = in.uv * stripSize;
-    float hasMini = uniforms.stripAndBlur.w;
     float overLight = uniforms.opticsB.z;
 
-    // 1. Pill masks + grounded shadows (transparent outside pills so live NavigationStack shows natively)
-    float navSD = sdCapsule(pt - uniforms.navRect.xy, uniforms.navRect.z, uniforms.navRect.w);
-    float navMask = clamp((0.8 - navSD) / 1.4, 0.0, 1.0);
-    float barShadowA = pillShadowAlpha(pt, uniforms.navRect, overLight);
-
-    float miniMask = 0.0;
-    if (hasMini > 0.5) {
-        float miniSD = sdCapsule(pt - uniforms.miniRect.xy, uniforms.miniRect.z, uniforms.miniRect.w);
-        miniMask = clamp((0.8 - miniSD) / 1.4, 0.0, 1.0);
-        float miniShadow = pillShadowAlpha(pt, uniforms.miniRect, overLight);
-        barShadowA = clamp(barShadowA + miniShadow * (1.0 - barShadowA), 0.0, 0.68);
-    }
-
-    float pillMask = max(navMask, miniMask);
-    float3 compRGB = float3(compositedTex.sample(linSampler, in.uv).rgb);
-    float baseA = clamp(pillMask + barShadowA * (1.0 - pillMask), 0.0, 1.0);
-    float4 outPremul = float4(compRGB * pillMask, baseA);
-
-    // 2. Overflowing 114x80 Crystal-Clear Snell's Law Liquid Loupe
+    // 1. Native 120Hz UIVisualEffectView pills render the resting/scrolling Nav Bar & Mini-Player glass;
+    //    Metal renders ONLY the overflowing 114x80 Snell's Law Liquid Loupe & its drop shadow on top!
     float morph = clamp(uniforms.opticsA.w, 0.0, 1.0);
     if (morph <= 0.002) {
-        return half4(outPremul);
+        return half4(0.0);
     }
 
     float2 loupeCenter = uniforms.loupeGeom.xy;
@@ -333,8 +299,8 @@ fragment half4 liquidLoupePresentFragment(
     float2 rel = pt - loupeCenter;
 
     // Quick reject outside loupe + full drop shadow tail (zero rectangular cutoff)
-    if (abs(rel.x) > 57.0 * sx + 48.0 || abs(rel.y) > 40.0 * sy + 56.0) {
-        return half4(outPremul);
+    if (abs(rel.x) > 57.0 * sx + 48.0 || abs(rel.y) > 40.0 * sy + 72.0) {
+        return half4(0.0);
     }
 
     // Canonical 114x80 capsule space (exact `liquid-nav` generateLiquidLoupeMap)
@@ -348,22 +314,20 @@ fragment half4 liquidLoupePresentFragment(
     float distSpine = length(float2(qx, p.y));
     float signedDist = distSpine - radius;
 
-    // Outside loupe: grounded drop shadow (`0 14 34 black 0.42`, `0 2 10 black 0.24`)
+    // Grounded drop shadow (`0 14 34 black 0.42`, `0 2 10 black 0.24`)
+    float pyFar = (rel.y - 11.0) / sy;
+    float sdFar = length(float2(qx, pyFar)) - radius;
+    float pyNear = (rel.y - 2.0) / sy;
+    float sdNear = length(float2(qx, pyNear)) - radius;
+    float shScale = (overLight > 0.5) ? 0.36 : 1.0;
+    float shA = clamp(
+        (exp(-max(sdFar, 0.0) / 14.0) * 0.36 + exp(-max(sdNear, 0.0) / 4.5) * 0.20) * morph * shScale,
+        0.0,
+        0.54
+    );
+
     if (signedDist > 0.75) {
-        float pyFar = (rel.y - 11.0) / sy;
-        float sdFar = length(float2(qx, pyFar)) - radius;
-        float pyNear = (rel.y - 2.0) / sy;
-        float sdNear = length(float2(qx, pyNear)) - radius;
-        float shScale = (overLight > 0.5) ? 0.36 : 1.0;
-        float shA = clamp(
-            (exp(-max(sdFar, 0.0) / 14.0) * 0.36 + exp(-max(sdNear, 0.0) / 4.5) * 0.20) * morph * shScale,
-            0.0,
-            0.54
-        );
-        // Premultiplied Source-Over black shadow (0, 0, 0, shA) onto outPremul
-        outPremul.rgb *= (1.0 - shA);
-        outPremul.a = clamp(shA + outPremul.a * (1.0 - shA), 0.0, 1.0);
-        return half4(outPremul);
+        return half4(0.0h, 0.0h, 0.0h, half(shA));
     }
 
     // Exact Snell's Law curved bezel refraction (`bezelWidth = 20%`, flat center dome = ZERO distortion!)
@@ -430,6 +394,7 @@ fragment half4 liquidLoupePresentFragment(
     }
 
     float blend = clamp(edgeMask * morph, 0.0, 1.0);
-    float4 finalPremul = mix(outPremul, float4(clamp(rgb, 0.0, 1.0), 1.0), blend);
+    float outA = clamp(blend + shA * (1.0 - blend), 0.0, 1.0);
+    float4 finalPremul = float4(clamp(rgb, 0.0, 1.0) * blend, outA);
     return half4(finalPremul);
 }

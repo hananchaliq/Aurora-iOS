@@ -64,14 +64,12 @@ final class LiquidLoupePhysics {
     private(set) var activeIndex: Int = 0
     private(set) var isAnimating: Bool = false
 
-    // Interactive finger-touch liquid ripple & tactile press feedback (GPU + SwiftUI)
-    @ObservationIgnored private(set) var touchRippleCenter: CGPoint = .zero
-    @ObservationIgnored private(set) var touchRippleProgress: CGFloat = 0
-    @ObservationIgnored private(set) var touchRippleEnergy: CGFloat = 0
+    // Tactile press feedback (clean spring without water ripple)
     private(set) var isMiniPlayerPressed: Bool = false
     private(set) var miniPressScale: CGFloat = 1.0
     @ObservationIgnored private var miniPressScaleVel: CGFloat = 0
     private(set) var tabTapBounceIndex: Int? = nil
+    @ObservationIgnored var onWakeLoupeMetal: (() -> Void)?
 
     /// Launch-only fractional tab offset (e.g. `--preview-lens-offset 0.45`) for mid-glide CI verification.
     let previewTabOffset: CGFloat?
@@ -117,6 +115,12 @@ final class LiquidLoupePhysics {
 
     var clampedMorph: Double {
         max(0, min(1, Double(morph)))
+    }
+
+    /// True ONLY when the overflowing 114x80 Liquid Loupe needs Metal GPU rendering.
+    /// False while resting, scrolling, or interacting with the Mini-Player -> 0% Metal CPU/GPU cost!
+    var wantsLoupeRender: Bool {
+        clampedMorph > 0.002 || isPointerDown || flightBoost > 0 || (config?.effectiveAlwaysShowLens == true)
     }
 
     var restPillOpacity: Double {
@@ -203,30 +207,9 @@ final class LiquidLoupePhysics {
         wakeLoop()
     }
 
-    /// Triggers an expanding GPU liquid caustic ripple from the exact finger contact point inside the dock strip.
-    func triggerTouchRipple(atStripPoint point: CGPoint, energy: CGFloat = 1.0) {
-        touchRippleCenter = point
-        touchRippleProgress = 0.01
-        touchRippleEnergy = max(0.2, min(1.0, energy))
-        wakeLoop()
-    }
-
-    func updateTouchRipplePosition(_ point: CGPoint) {
-        touchRippleCenter = point
-        touchRippleEnergy = max(touchRippleEnergy, 0.72)
-        if touchRippleProgress > 0.45 {
-            touchRippleProgress = 0.16
-        }
-        wakeLoop()
-    }
-
-    func setMiniPlayerPressed(_ pressed: Bool, stripPoint: CGPoint? = nil) {
+    func setMiniPlayerPressed(_ pressed: Bool) {
         isMiniPlayerPressed = pressed
-        if pressed, let stripPoint {
-            triggerTouchRipple(atStripPoint: stripPoint, energy: 0.92)
-        } else {
-            wakeLoop()
-        }
+        wakeLoop()
     }
 
     func triggerTabPop(_ index: Int) {
@@ -348,6 +331,9 @@ final class LiquidLoupePhysics {
     private func wakeLoop() {
         setupDisplayLinkIfNeeded()
         isAnimating = true
+        if wantsLoupeRender {
+            onWakeLoupeMetal?()
+        }
         if displayLinkHolder.link?.isPaused == true {
             lastTimestamp = 0
             displayLinkHolder.link?.isPaused = false
@@ -407,22 +393,8 @@ final class LiquidLoupePhysics {
         squashVel = CGFloat(squashVelNext)
         squash += squashVel * CGFloat(dt)
 
-        // 4. Interactive Finger-Touch Liquid Ripple & Mini-Player Press Spring (0% CPU once settled!)
+        // 4. Mini-Player Tactile Press Spring (0% CPU once settled, zero water ripple)
         let isHoldingAny = isPointerDown || isMiniPlayerPressed
-        if touchRippleEnergy > 0.001 || isHoldingAny {
-            if isHoldingAny {
-                touchRippleProgress = min(0.65, touchRippleProgress + CGFloat(dt * 1.35))
-                touchRippleEnergy = max(0.38, touchRippleEnergy - CGFloat(dt * 0.65))
-            } else {
-                touchRippleProgress = min(1.0, touchRippleProgress + CGFloat(dt * 1.95))
-                touchRippleEnergy = max(0.0, touchRippleEnergy - CGFloat(dt * 3.1))
-                if touchRippleEnergy <= 0.002 || touchRippleProgress >= 1.0 {
-                    touchRippleEnergy = 0
-                    touchRippleProgress = 0
-                }
-            }
-        }
-
         let miniTarget: CGFloat = isMiniPlayerPressed ? 0.972 : 1.0
         let miniVelNext = (Double(miniPressScaleVel) + Double(miniTarget - miniPressScale) * 420.0 * dt) * exp(-26.0 * dt)
         miniPressScaleVel = CGFloat(miniVelNext)
@@ -432,10 +404,9 @@ final class LiquidLoupePhysics {
         let posSettled = distToTarget < 0.05 && speed < 0.4
         let morphSettled = abs(Double(morphTarget - morph)) < 0.002 && abs(Double(morphVel)) < 0.01
         let squashSettled = abs(Double(squash)) < 0.001 && abs(Double(squashVel)) < 0.01
-        let rippleSettled = touchRippleEnergy <= 0.001
         let miniSettled = abs(Double(miniTarget - miniPressScale)) < 0.0008 && abs(Double(miniPressScaleVel)) < 0.005
 
-        if !isHoldingAny && flightBoost <= 0 && posSettled && morphSettled && squashSettled && rippleSettled && miniSettled {
+        if !isHoldingAny && flightBoost <= 0 && posSettled && morphSettled && squashSettled && miniSettled {
             miniPressScale = miniTarget
             miniPressScaleVel = 0
             pos = posTarget

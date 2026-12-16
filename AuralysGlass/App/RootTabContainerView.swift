@@ -82,9 +82,18 @@ struct RootTabContainerView: View {
                 }
                 .ignoresSafeArea()
 
-                // Layers 2, 3, 4: Bottom Dock Strip pinned cleanly to physical screen bottom
+                // Layers 2a, 2b, 3, 4: Bottom Dock Strip pinned cleanly to physical screen bottom
                 ZStack(alignment: .bottom) {
-                    // Layer 2 (Isolated Foreground Source): Crisp Mini-Player controls, resting pill & 4 vector tabs
+                    // Layer 2a (Native 120Hz GPU Glass Pills — UIVisualEffectView CABackdropLayer, 0% CPU scroll lag!)
+                    LiquidDockNativeGlassLayer(
+                        physics: dockPhysics,
+                        safeAreaBottom: safeBottom,
+                        miniSwipeOffsetX: miniSwipeOffsetX
+                    )
+                    .frame(width: width, height: stripHeight)
+                    .allowsHitTesting(false)
+
+                    // Layer 2b (Isolated Foreground Controls — crisp native 120Hz controls & Metal Loupe source)
                     IsolatedCaptureHostView(bridge: captureBridge, role: .foreground) {
                         LiquidDockVisualLayer(
                             physics: dockPhysics,
@@ -103,7 +112,7 @@ struct RootTabContainerView: View {
                     .frame(width: width, height: stripHeight)
                     .allowsHitTesting(false)
 
-                    // Layer 3 (Real-Time 2-Pass Metal Live Backdrop Compositor)
+                    // Layer 3 (On-Demand 120Hz Metal Overflowing Liquid Loupe — 0% CPU/GPU at rest & during scroll!)
                     MetalLiquidDockView(
                         bridge: captureBridge,
                         physics: dockPhysics,
@@ -111,7 +120,8 @@ struct RootTabContainerView: View {
                         player: player,
                         hasMiniPlayer: player.currentTrack != nil,
                         safeAreaBottom: safeBottom,
-                        isPlayerExpanded: player.isPlayerExpanded
+                        isPlayerExpanded: player.isPlayerExpanded,
+                        isLoupeActive: dockPhysics.wantsLoupeRender
                     )
                     .frame(width: width, height: stripHeight)
                     .allowsHitTesting(false)

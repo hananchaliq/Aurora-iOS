@@ -1,11 +1,181 @@
 import SwiftUI
+import UIKit
 
-/// Layer 2 Pure Visual Dock captured at 2x Retina into Metal `foregroundTex`:
+/// Hardware-accelerated native UIKit `UIVisualEffectView` (`CABackdropLayer`) so both the
+/// Mini-Player and Bottom Navbar glass backdrops track live ScrollView movement at native
+/// 60/120Hz ProMotion inside QuartzCore's WindowServer with 0% CPU capture overhead and zero stutter.
+/// Never applies partial `alpha < 1.0` to `UIVisualEffectView` (strict UIKit backdrop contract).
+struct NativeDockBlurView: UIViewRepresentable {
+    let overLight: Bool
+    let barBlur: Double
+
+    private func blurStyle() -> UIBlurEffect.Style {
+        if overLight {
+            if barBlur <= 10 { return .systemUltraThinMaterialLight }
+            if barBlur <= 22 { return .systemThinMaterialLight }
+            return .systemMaterialLight
+        } else {
+            if barBlur <= 10 { return .systemUltraThinMaterialDark }
+            if barBlur <= 22 { return .systemThinMaterialDark }
+            return .systemMaterialDark
+        }
+    }
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let style = blurStyle()
+        let view = UIVisualEffectView(effect: barBlur > 0.5 ? UIBlurEffect(style: style) : nil)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.clipsToBounds = true
+        view.overrideUserInterfaceStyle = overLight ? .light : .dark
+        context.coordinator.lastOverLight = overLight
+        context.coordinator.lastStyle = style
+        context.coordinator.lastEnabled = barBlur > 0.5
+        return view
+    }
+
+    func updateUIView(_ uiView: UIVisualEffectView, context: Context) {
+        let style = blurStyle()
+        let enabled = barBlur > 0.5
+        let targetUIStyle: UIUserInterfaceStyle = overLight ? .light : .dark
+        if uiView.overrideUserInterfaceStyle != targetUIStyle {
+            uiView.overrideUserInterfaceStyle = targetUIStyle
+        }
+        if context.coordinator.lastOverLight != overLight
+            || context.coordinator.lastStyle != style
+            || context.coordinator.lastEnabled != enabled {
+            uiView.effect = enabled ? UIBlurEffect(style: style) : nil
+            context.coordinator.lastOverLight = overLight
+            context.coordinator.lastStyle = style
+            context.coordinator.lastEnabled = enabled
+        }
+        uiView.isHidden = !enabled
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    final class Coordinator {
+        var lastOverLight: Bool = false
+        var lastStyle: UIBlurEffect.Style = .systemUltraThinMaterialDark
+        var lastEnabled: Bool = true
+    }
+}
+
+/// Layer 2a Native 120Hz GPU Liquid Glass Pill Backdrops (Mini-Player + Bottom Navbar):
+/// Rendered directly in SwiftUI behind `LiquidDockVisualLayer` (never inside `foregroundView`)
+/// so scrolling content underneath is always silky-smooth 60/120Hz with zero CPU capture lag.
+struct LiquidDockNativeGlassLayer: View {
+    let physics: LiquidLoupePhysics
+    let safeAreaBottom: CGFloat
+    let miniSwipeOffsetX: CGFloat
+
+    @Environment(AudioPlayerEngine.self) private var player
+    @Environment(LiquidGlassConfig.self) private var glassConfig
+
+    var body: some View {
+        GeometryReader { geo in
+            let dockW = LiquidLoupePhysics.dockWidth(forContainerWidth: geo.size.width)
+            let bottomM = LiquidLoupePhysics.bottomMargin(safeAreaBottom: safeAreaBottom)
+
+            VStack(spacing: LiquidLoupePhysics.dockGap) {
+                if player.currentTrack != nil {
+                    glassCapsule(width: dockW, height: LiquidLoupePhysics.miniHeight)
+                        .scaleEffect(physics.miniPressScale)
+                        .offset(x: miniSwipeOffsetX * 0.3)
+                }
+
+                glassCapsule(width: dockW, height: LiquidLoupePhysics.barHeight)
+            }
+            .padding(.bottom, bottomM)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func glassCapsule(width: CGFloat, height: CGFloat) -> some View {
+        let overLight = glassConfig.overLight
+        let rawTint = min(0.82, max(0.08, glassConfig.tintOpacity / 100.0))
+        // Layer subtly over UIBlurEffect so translucent colors remain vivid without muddy grey buildup
+        let tintFillOpacity = overLight ? rawTint * 0.55 : rawTint * 0.72
+        let tintColor = overLight
+            ? Color(red: 246.0 / 255.0, green: 248.0 / 255.0, blue: 252.0 / 255.0)
+            : Color(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 28.0 / 255.0)
+
+        return ZStack {
+            // Exterior-only grounded drop shadow: punches out the capsule interior via destinationOut
+            // on a sibling compositingGroup so UIVisualEffectView stays un-composited & crystal clear.
+            Capsule()
+                .fill(Color.black)
+                .frame(width: width, height: height)
+                .shadow(
+                    color: Color.black.opacity(overLight ? 0.16 : 0.44),
+                    radius: overLight ? 12 : 16,
+                    x: 0,
+                    y: overLight ? 6 : 9
+                )
+                .overlay(
+                    Capsule()
+                        .frame(width: width, height: height)
+                        .blendMode(.destinationOut)
+                )
+                .compositingGroup()
+
+            ZStack {
+                NativeDockBlurView(overLight: overLight, barBlur: glassConfig.barBlur)
+
+                Capsule()
+                    .fill(tintColor.opacity(tintFillOpacity))
+
+                // Subtle Apple glass top-to-bottom optical volume depth
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: overLight
+                                ? [Color.white.opacity(0.24), Color.clear, Color.white.opacity(0.10)]
+                                : [Color.white.opacity(0.09), Color.clear, Color.black.opacity(0.10), Color.white.opacity(0.04)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                // Crisp 1px 152deg diagonal Apple specular glass rim
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: overLight
+                                ? [
+                                    Color.white.opacity(0.92),
+                                    Color.white.opacity(0.36),
+                                    Color.white.opacity(0.18),
+                                    Color.white.opacity(0.88)
+                                ]
+                                : [
+                                    Color.white.opacity(0.54),
+                                    Color.white.opacity(0.24),
+                                    Color.white.opacity(0.18),
+                                    Color.white.opacity(0.48)
+                                ],
+                            startPoint: UnitPoint(x: 0.12, y: 0.0),
+                            endPoint: UnitPoint(x: 0.88, y: 1.0)
+                        ),
+                        lineWidth: 1.0
+                    )
+            }
+            .frame(width: width, height: height)
+            .clipShape(Capsule())
+        }
+        .frame(width: width, height: height)
+    }
+}
+
+/// Layer 2b Pure Foreground Dock Controls (rendered directly at native Retina 3x & 120Hz,
+/// and captured into Metal `foregroundTex` ONLY while the overflowing 114x80 Liquid Loupe is active):
 /// - Renders ONLY the crisp foreground controls (Mini-Player top white progress line, artwork,
 ///   marquee title, artist, heart, solid white Play/Pause circle, next button, Borderless Resting Pill,
 ///   and 4 exact `AuroraTabIcon` vector tabs & labels).
-/// - Contains ZERO glass fill, blur, or rim — `MetalLiquidDockView` renders the real 220%-saturated
-///   curved-edge glass behind it and the crystal-clear overflowing `114x80` Liquid Loupe on top!
+/// - Contains ZERO glass fill, blur, or rim so Metal Loupe compositing stays 100% transparent around icons.
 struct LiquidDockVisualLayer: View {
     let physics: LiquidLoupePhysics
     let safeAreaBottom: CGFloat
@@ -25,6 +195,10 @@ struct LiquidDockVisualLayer: View {
                 if let track = player.currentTrack {
                     miniPlayerVisual(track: track, width: dockW)
                         .offset(x: miniSwipeOffsetX * 0.3)
+                        .animation(
+                            physics.isMiniPlayerPressed ? nil : .spring(response: 0.30, dampingFraction: 0.72),
+                            value: miniSwipeOffsetX
+                        )
                 }
 
                 navbarVisual(dockWidth: dockW)
@@ -243,11 +417,6 @@ struct LiquidDockHitOverlay: View {
     }
 
     private func miniPlayerHitTarget(track: Track, width: CGFloat) -> some View {
-        let stripH = LiquidLoupePhysics.stripHeight(safeAreaBottom: safeAreaBottom)
-        let bottomM = LiquidLoupePhysics.bottomMargin(safeAreaBottom: safeAreaBottom)
-        let miniCY = stripH - bottomM - LiquidLoupePhysics.barHeight - LiquidLoupePhysics.dockGap - LiquidLoupePhysics.miniHeight * 0.5
-        let dockLeft = (containerWidth - width) * 0.5
-
         return HStack(spacing: 0) {
             // Left & center body: instant tactile press, tap to expand, swipe horizontally to skip, swipe up to expand
             Color.clear
@@ -258,15 +427,8 @@ struct LiquidDockHitOverlay: View {
                             state = true
                         }
                         .onChanged { value in
-                            bridge.requestHighRefresh()
-                            let touchPt = CGPoint(
-                                x: dockLeft + value.location.x,
-                                y: miniCY - LiquidLoupePhysics.miniHeight * 0.5 + value.location.y
-                            )
                             if !physics.isMiniPlayerPressed {
-                                physics.setMiniPlayerPressed(true, stripPoint: touchPt)
-                            } else {
-                                physics.updateTouchRipplePosition(touchPt)
+                                physics.setMiniPlayerPressed(true)
                             }
                             if abs(value.translation.width) > 12 && abs(value.translation.width) > abs(value.translation.height) {
                                 miniSwipeOffsetX = value.translation.width
@@ -316,12 +478,10 @@ struct LiquidDockHitOverlay: View {
                     onExpandPlayer()
                 }
 
-            // Trailing action buttons aligned 1:1 over the Metal-rendered icons (with GPU touch ripples!)
+            // Trailing action buttons aligned 1:1 over the native Mini-Player icons
             HStack(spacing: 5) {
                 Button {
                     Haptics.light()
-                    bridge.requestHighRefresh()
-                    physics.triggerTouchRipple(atStripPoint: CGPoint(x: dockLeft + width - 98, y: miniCY), energy: 0.95)
                     Task { await player.toggleLike(for: track) }
                 } label: {
                     Color.clear.frame(width: 34, height: 48)
@@ -332,8 +492,6 @@ struct LiquidDockHitOverlay: View {
 
                 Button {
                     Haptics.medium()
-                    bridge.requestHighRefresh()
-                    physics.triggerTouchRipple(atStripPoint: CGPoint(x: dockLeft + width - 60, y: miniCY), energy: 1.0)
                     player.togglePlayPause()
                 } label: {
                     Color.clear.frame(width: 40, height: 48)
@@ -344,8 +502,6 @@ struct LiquidDockHitOverlay: View {
 
                 Button {
                     Haptics.light()
-                    bridge.requestHighRefresh()
-                    physics.triggerTouchRipple(atStripPoint: CGPoint(x: dockLeft + width - 26, y: miniCY), energy: 0.95)
                     player.skipNext()
                 } label: {
                     Color.clear.frame(width: 32, height: 48)
@@ -362,10 +518,6 @@ struct LiquidDockHitOverlay: View {
 
     private func navbarHitTarget(dockWidth: CGFloat, trackWidth: CGFloat) -> some View {
         let tabW = max(1, trackWidth / CGFloat(tabs.count))
-        let stripH = LiquidLoupePhysics.stripHeight(safeAreaBottom: safeAreaBottom)
-        let bottomM = LiquidLoupePhysics.bottomMargin(safeAreaBottom: safeAreaBottom)
-        let navCY = stripH - bottomM - LiquidLoupePhysics.barHeight * 0.5
-        let trackLeft = (containerWidth - trackWidth) * 0.5
 
         return HStack(spacing: 0) {
             ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, _ in
@@ -393,16 +545,6 @@ struct LiquidDockHitOverlay: View {
                     state = true
                 }
                 .onChanged { value in
-                    bridge.requestHighRefresh()
-                    let stripPt = CGPoint(
-                        x: trackLeft + value.location.x,
-                        y: navCY - LiquidLoupePhysics.trackHeight * 0.5 + value.location.y
-                    )
-                    if physics.touchRippleEnergy < 0.05 {
-                        physics.triggerTouchRipple(atStripPoint: stripPt, energy: 1.0)
-                    } else {
-                        physics.updateTouchRipplePosition(stripPt)
-                    }
                     physics.handleDragChanged(localX: value.location.x) { hoveredIdx in
                         Haptics.selection()
                         physics.triggerTabPop(hoveredIdx)
@@ -412,11 +554,6 @@ struct LiquidDockHitOverlay: View {
                     }
                 }
                 .onEnded { value in
-                    let stripPt = CGPoint(
-                        x: trackLeft + value.location.x,
-                        y: navCY - LiquidLoupePhysics.trackHeight * 0.5 + value.location.y
-                    )
-                    physics.triggerTouchRipple(atStripPoint: stripPt, energy: 0.85)
                     physics.handleDragEnded(localX: value.location.x) { targetIdx in
                         if tabs.indices.contains(targetIdx) {
                             physics.triggerTabPop(targetIdx)

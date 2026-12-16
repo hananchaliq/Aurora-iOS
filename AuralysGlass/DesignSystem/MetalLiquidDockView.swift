@@ -12,7 +12,7 @@ struct LiquidDockUniforms {
     var loupeGeom: SIMD4<Float>
     var opticsA: SIMD4<Float>
     var opticsB: SIMD4<Float>
-    var touchRipple: SIMD4<Float>
+    var reserved: SIMD4<Float>
 }
 
 /// Non-observable weak-reference bridge connecting the isolated Backdrop & Foreground
@@ -178,6 +178,7 @@ struct MetalLiquidDockView: UIViewRepresentable {
     let hasMiniPlayer: Bool
     let safeAreaBottom: CGFloat
     let isPlayerExpanded: Bool
+    let isLoupeActive: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -215,7 +216,8 @@ struct MetalLiquidDockView: UIViewRepresentable {
         context.coordinator.updateState(
             hasMiniPlayer: hasMiniPlayer,
             safeAreaBottom: safeAreaBottom,
-            isPlayerExpanded: isPlayerExpanded
+            isPlayerExpanded: isPlayerExpanded,
+            isLoupeActive: isLoupeActive
         )
     }
 
@@ -274,6 +276,7 @@ struct MetalLiquidDockView: UIViewRepresentable {
         private var hasMiniPlayer: Bool
         private var safeAreaBottom: CGFloat
         private var isPlayerExpanded: Bool = false
+        private var isLoupeActive: Bool = false
 
         private weak var mtkView: MTKView?
         private var device: MTLDevice?
@@ -339,6 +342,9 @@ struct MetalLiquidDockView: UIViewRepresentable {
             bridge.onRequestHighRefresh = { [weak self] in
                 self?.boostFrameRateForInteraction()
             }
+            physics.onWakeLoupeMetal = { [weak self] in
+                self?.boostFrameRateForInteraction()
+            }
             updatePauseState()
         }
 
@@ -346,18 +352,21 @@ struct MetalLiquidDockView: UIViewRepresentable {
             let now = CACurrentMediaTime()
             backdropActiveBurstUntil = max(backdropActiveBurstUntil, now + 0.45)
             foregroundBurstUntil = max(foregroundBurstUntil, now + 0.45)
+            updatePauseState()
             if let mtkView, !mtkView.isPaused, mtkView.preferredFramesPerSecond < 120 {
                 mtkView.preferredFramesPerSecond = 120
             }
         }
 
-        func updateState(hasMiniPlayer: Bool, safeAreaBottom: CGFloat, isPlayerExpanded: Bool) {
+        func updateState(hasMiniPlayer: Bool, safeAreaBottom: CGFloat, isPlayerExpanded: Bool, isLoupeActive: Bool) {
             let layoutChanged = (self.hasMiniPlayer != hasMiniPlayer)
                 || abs(self.safeAreaBottom - safeAreaBottom) > 0.5
                 || (self.isPlayerExpanded && !isPlayerExpanded)
+                || (!self.isLoupeActive && isLoupeActive)
             self.hasMiniPlayer = hasMiniPlayer
             self.safeAreaBottom = safeAreaBottom
             self.isPlayerExpanded = isPlayerExpanded
+            self.isLoupeActive = isLoupeActive
             bridge.isPlayerExpanded = isPlayerExpanded
             if layoutChanged {
                 lastBackdropCaptureTime = 0
@@ -423,9 +432,14 @@ struct MetalLiquidDockView: UIViewRepresentable {
             guard let mtkView else { return }
             let ready = blurPipeline != nil && compositePipeline != nil && presentPipeline != nil
             let bgNow = isAppInBackground || UIApplication.shared.applicationState == .background
-            let shouldPause = !ready || bgNow || isPlayerExpanded
+            let loupeNeeded = physics.wantsLoupeRender
+            let shouldPause = !ready || bgNow || isPlayerExpanded || !loupeNeeded
             if mtkView.isPaused != shouldPause {
                 mtkView.isPaused = shouldPause
+            }
+            let shouldHide = bgNow || isPlayerExpanded || !loupeNeeded
+            if mtkView.isHidden != shouldHide {
+                mtkView.isHidden = shouldHide
             }
         }
 
@@ -473,7 +487,8 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 return true
             }
 
-            let bgScale: CGFloat = 1.5
+            // 0.75x backdrop scale is 4x faster to rasterize and visually identical after 7pt Gaussian blur
+            let bgScale: CGFloat = 0.75
             let fgScale: CGFloat = 2.0
             let bgW = max(32, Int((stripSize.width * bgScale).rounded()))
             let bgH = max(32, Int((stripSize.height * bgScale).rounded()))
@@ -673,7 +688,11 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 ctx.scaleBy(x: scaleX, y: -scaleY)
                 ctx.translateBy(x: -stripInBackdrop.origin.x, y: -stripInBackdrop.origin.y)
                 ctx.clip(to: stripInBackdrop)
-                backdropView.layer.render(in: ctx)
+                if let presentation = backdropView.layer.presentation() {
+                    presentation.render(in: ctx)
+                } else {
+                    backdropView.layer.render(in: ctx)
+                }
                 ctx.restoreGState()
                 hasPopulatedInitialBackdrop = true
                 backdropBufferGeneration &+= 1
@@ -747,6 +766,17 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 return
             }
 
+            // Sleep immediately at 0% CPU/GPU whenever the overflowing 114x80 Liquid Loupe is settled;
+            // native 120Hz UIVisualEffectView pills handle all resting & scrolling glass backdrops seamlessly!
+            if !physics.wantsLoupeRender {
+                view.isHidden = true
+                view.isPaused = true
+                return
+            }
+            if view.isHidden {
+                view.isHidden = false
+            }
+
             let now = CACurrentMediaTime()
             let signature = buildForegroundSignature()
             let discreteChanged = signature.differsDiscretely(from: lastForegroundSignature)
@@ -764,8 +794,8 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 }
             }
 
-            // Probe UIScrollView scroll state at most every ~50ms
-            if now - lastScrollProbeTime >= 0.05 {
+            // Probe UIScrollView scroll state at most every ~33ms when alwaysShowLens is active
+            if now - lastScrollProbeTime >= 0.033 {
                 lastScrollProbeTime = now
                 if let backdropView = bridge.backdropView {
                     cachedBackdropScrolling = isBackdropScrolling(in: backdropView)
@@ -780,10 +810,12 @@ struct MetalLiquidDockView: UIViewRepresentable {
             let isLoupeOrMiniDragging = physics.isAnimating || abs(bridge.miniSwipeOffsetX) > 0.5
             let isBackdropActive = isLoupeOrMiniDragging || cachedBackdropScrolling || (now < backdropActiveBurstUntil)
 
-            // Adaptive display cadence: 120Hz during loupe/mini drag, 30Hz during scroll/settle burst, 20Hz at rest
+            // Adaptive display cadence while Loupe is visible: 120Hz during glide, 60Hz during scroll, 20Hz at rest
             let targetFPS: Int
             if isLoupeOrMiniDragging {
                 targetFPS = 120
+            } else if cachedBackdropScrolling {
+                targetFPS = 60
             } else if isBackdropActive || (now < foregroundBurstUntil) {
                 targetFPS = 30
             } else {
@@ -817,11 +849,10 @@ struct MetalLiquidDockView: UIViewRepresentable {
             let rawBackdropTex = rawBackdropRing[slot]
             let foregroundTex = foregroundRing[slot]
 
-            // Smart throttled CPU capture:
-            // - Backdrop: ~28Hz during active scrolling/loupe drag, ~6Hz when settled
-            // - Foreground: immediate on discrete state change, <=30Hz on continuous swipe/pill motion,
-            //   ~12Hz when marquee/visualizer/spinner is actively animating, and 0Hz when completely idle!
-            let backdropInterval: CFTimeInterval = isBackdropActive ? (1.0 / 28.0) : (1.0 / 6.0)
+            // Smart throttled CPU capture while Loupe is active (60Hz during scroll if alwaysShowLens is ON)
+            let backdropInterval: CFTimeInterval = cachedBackdropScrolling
+                ? (1.0 / 60.0)
+                : (isBackdropActive ? (1.0 / 30.0) : (1.0 / 6.0))
             let shouldReRenderBackdrop = !hasPopulatedInitialBackdrop
                 || tabOrConfigChanged
                 || lastBackdropCaptureTime == 0
@@ -924,12 +955,7 @@ struct MetalLiquidDockView: UIViewRepresentable {
                     glassConfig.overLight ? 1.0 : 0.0,
                     0.0
                 ),
-                touchRipple: SIMD4<Float>(
-                    Float(physics.touchRippleCenter.x),
-                    Float(physics.touchRippleCenter.y),
-                    Float(physics.touchRippleProgress),
-                    Float(physics.touchRippleEnergy)
-                )
+                reserved: SIMD4<Float>(0, 0, 0, 0)
             )
 
             // Pass 1a: Separable Gaussian Blur Horizontal (rawBackdropTex -> blurHTex)
