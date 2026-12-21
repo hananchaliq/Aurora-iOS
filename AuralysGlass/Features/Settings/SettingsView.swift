@@ -9,7 +9,6 @@ struct SettingsView: View {
     @Environment(YTMusicAuthManager.self) private var authManager
     @Environment(OfflineDownloadManager.self) private var downloadManager
     @Environment(ListeningStatsManager.self) private var statsManager
-    @Environment(LiquidGlassConfig.self) private var glassConfig
     @Environment(AuroraUpdateChecker.self) private var updateChecker
 
     @State private var filterText = ""
@@ -95,20 +94,17 @@ struct SettingsView: View {
                     .listRowBackground(AuralysTheme.cardSurface)
                 }
 
-                // Tampilan & Optik Liquid Glass (iOS 26)
+                // Tampilan & Optik Liquid Glass
                 if matches("tampilan liquid glass refraksi chromatic blur bevel lensa optik") {
-                    Section("Tampilan & Liquid Glass") {
+                    Section("Tampilan") {
                         Button {
                             Haptics.light()
                             onOpenLiquidGlassSettings()
                         } label: {
                             HStack(spacing: 12) {
-                                Label("Liquid Glass Settings", systemImage: "sparkles")
+                                Label("Liquid Glass Settings", systemImage: "square.2.layers.3d")
                                     .foregroundStyle(.white)
                                 Spacer()
-                                Text("Refraksi \(Int(glassConfig.refraction)) • RGB \(Int(glassConfig.chromatic))")
-                                    .font(.caption)
-                                    .foregroundStyle(AuralysTheme.textSecondary)
                                 Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(AuralysTheme.textTertiary)
@@ -119,7 +115,7 @@ struct SettingsView: View {
                 }
 
                 // Suara dan Pemutaran
-                if matches("suara pemutaran audio kualitas autoplay sponsorblock tempo pitch crossfade eq") {
+                if matches("suara pemutaran audio kualitas autoplay sponsorblock tempo pitch crossfade eq latar belakang tiktok instagram game panggilan campur mix") {
                     Section("Suara dan pemutaran") {
                         Picker("Kualitas Audio", selection: $bindablePlayer.preferredQuality) {
                             ForEach(AudioQuality.allCases) { quality in
@@ -127,8 +123,18 @@ struct SettingsView: View {
                             }
                         }
 
+                        Toggle(isOn: $bindablePlayer.mixAudioInBackground) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label("Putar Tanpa Jeda di Aplikasi Lain", systemImage: "speaker.wave.2")
+                                Text("Musik tetap berjalan saat membuka TikTok, Instagram, atau game. Matikan untuk kontrol eksklusif Layar Terkunci.")
+                                    .font(.caption2)
+                                    .foregroundStyle(AuralysTheme.textSecondary)
+                            }
+                        }
+                        .tint(AuralysTheme.accentCyan)
+
                         Toggle(isOn: $bindablePlayer.autoplayEnabled) {
-                            Label("Radio Putar Otomatis (Smart YT Mix)", systemImage: "infinity")
+                            Label("Radio Putar Otomatis", systemImage: "infinity")
                         }
                         .tint(AuralysTheme.accentCyan)
 
@@ -184,7 +190,7 @@ struct SettingsView: View {
                                 cacheNotice = "Cache stream & gambar berhasil dibersihkan."
                             }
                         } label: {
-                            Label(cacheNotice ?? "Bersihkan Cache Stream & Gambar", systemImage: "sparkles")
+                            Label(cacheNotice ?? "Bersihkan Cache Stream & Gambar", systemImage: "arrow.counterclockwise")
                         }
 
                         if !downloadManager.downloadedRecords.isEmpty {
@@ -219,24 +225,13 @@ struct SettingsView: View {
                 }
 
                 // Tentang Aurora
-                if matches("tentang aurora versi pembaruan update metrolist auvalys auralys") {
+                if matches("tentang aurora versi pembaruan update") {
                     Section("Tentang Aurora") {
                         HStack {
-                            Text("Aplikasi")
+                            Text("Versi")
                             Spacer()
-                            Text("Aurora v1.5.0 (iOS • Liquid Glass)")
-                                .foregroundStyle(AuralysTheme.textSecondary)
-                        }
-                        HStack {
-                            Text("Core Engine")
-                            Spacer()
-                            Text("AURORA_SYNC_V2 • Spotify Catalog • Listen Together")
-                                .foregroundStyle(AuralysTheme.accentMint)
-                        }
-                        HStack {
-                            Text("Fitur Kreatif")
-                            Spacer()
-                            Text("Live Photo 3D v2 • 12 Audio FX • Multi-Source Lirik")
+                            Text("Aurora v\(AuroraUpdateChecker.resolvedCurrentVersion)")
+                                .font(AuroraTypography.subhead.monospacedDigit())
                                 .foregroundStyle(AuralysTheme.textSecondary)
                         }
 

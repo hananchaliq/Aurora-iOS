@@ -860,7 +860,7 @@ final class ListenTogetherManager {
         req.httpBody = jsonData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("AuroraMusic/1.5.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AuroraMusic/\(AuroraUpdateChecker.resolvedCurrentVersion) (iOS)", forHTTPHeaderField: "User-Agent")
 
         let reqStart = Self.nowEpochMs()
         guard let (data, resp) = try? await urlSession.data(for: req),
@@ -887,7 +887,7 @@ final class ListenTogetherManager {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("AuroraMusic/1.5.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AuroraMusic/\(AuroraUpdateChecker.resolvedCurrentVersion) (iOS)", forHTTPHeaderField: "User-Agent")
 
         let reqStart = Self.nowEpochMs()
         guard let (data, resp) = try? await urlSession.data(for: req),

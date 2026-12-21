@@ -150,9 +150,9 @@ struct SearchView: View {
                                             .fill(AuralysTheme.accentRose)
                                             .frame(width: 7, height: 7)
                                     } else {
-                                        Image(systemName: "sparkles")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(isSelected ? .black : AuralysTheme.accentCyan)
+                                        Image(systemName: "music.note.list")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(isSelected ? .black : AuralysTheme.textSecondary)
                                     }
                                     Text(source.rawValue)
                                         .font(.caption.weight(.bold))
@@ -164,12 +164,6 @@ struct SearchView: View {
                                 .background(
                                     isSelected ? Color.white : AuralysTheme.cardSurface,
                                     in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        isSelected ? Color.clear : AuralysTheme.hairlineBorder,
-                                        lineWidth: 0.7
-                                    )
                                 )
                             }
                             .buttonStyle(.plain)
@@ -300,7 +294,8 @@ struct SearchView: View {
         if !player.recentlyPlayed.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Terakhir diputar")
-                    .font(.headline.weight(.bold))
+                    .font(AuroraTypography.sectionTitle)
+                    .tracking(AuroraTypography.sectionTitleTracking)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
 
@@ -337,7 +332,8 @@ struct SearchView: View {
             let rankedTracks = statsManager.topTracks.prefix(10).map(\.track)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Paling sering diputar")
-                    .font(.headline.weight(.bold))
+                    .font(AuroraTypography.sectionTitle)
+                    .tracking(AuroraTypography.sectionTitleTracking)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
 

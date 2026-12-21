@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct AuroraApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var authManager = YTMusicAuthManager()
     @State private var downloadManager = OfflineDownloadManager()
     @State private var statsManager = ListeningStatsManager()
@@ -56,6 +57,11 @@ struct AuroraApp: App {
                         }
                     } else if newValue == nil {
                         playerEngine.clearSyncedAccountData()
+                    }
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        playerEngine.refreshForegroundAudioHealth()
                     }
                 }
         }

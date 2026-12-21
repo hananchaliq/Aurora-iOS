@@ -15,7 +15,7 @@ struct HomeView: View {
     @State private var errorMessage: String?
 
     private let moodChips = [
-        "Podcasts", "Feel good", "Relax", "Energize", "Sad", "Commute", "Focus", "Workout"
+        "Santai", "Semangat", "Fokus", "Galau", "Olahraga", "Perjalanan", "Nostalgia", "Podcast"
     ]
 
     private enum GreetingDayPart {
@@ -91,25 +91,20 @@ struct HomeView: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 18) {
-                // Clean Non-Overlapping Header + Telegram-Style Animated Greeting Emoji
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Beranda")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AuralysTheme.textSecondary)
+                // Clean Header: Greeting + Animated Greeting Emoji (no redundant "Beranda" eyebrow)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(greetingText)
+                        .font(AuroraTypography.screenTitle)
+                        .tracking(AuroraTypography.screenTitleTracking)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
 
-                    HStack(alignment: .center, spacing: 8) {
-                        Text(greetingText)
-                            .font(.system(size: 29, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.76)
-
-                        TelegramGreetingEmojiView(dayPart: currentDayPart)
-                            .frame(width: 34, height: 34)
-                    }
+                    TelegramGreetingEmojiView(dayPart: currentDayPart)
+                        .frame(width: 32, height: 32)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .padding(.top, 10)
 
                 // Sleek Dismissible In-App Update Banner (24h throttled check to aurora.naan.my.id/api/releases)
                 if updateChecker.shouldShowBanner {
@@ -145,14 +140,11 @@ struct HomeView: View {
                                 onQuickSearchMood(mood)
                             } label: {
                                 Text(mood)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.white.opacity(0.90))
-                                    .padding(.horizontal, 16)
+                                    .font(AuroraTypography.subhead)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 15)
                                     .padding(.vertical, 9)
                                     .background(AuralysTheme.cardSurface, in: Capsule())
-                                    .overlay(
-                                        Capsule().strokeBorder(AuralysTheme.hairlineBorder, lineWidth: 0.7)
-                                    )
                             }
                             .buttonStyle(TactileGlassPressStyle(pressedScale: 0.93, isCapsule: true))
                         }
@@ -233,7 +225,8 @@ struct HomeView: View {
                             .frame(width: 48, height: 48)
 
                         Text(track.title)
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 13.5, weight: .semibold, design: .default))
+                            .tracking(-0.15)
                             .foregroundStyle(.white)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
@@ -248,9 +241,9 @@ struct HomeView: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(
                                 player.currentTrack?.id == track.id
-                                    ? AuralysTheme.accentCyan.opacity(0.55)
-                                    : AuralysTheme.hairlineBorder,
-                                lineWidth: 0.7
+                                    ? AuralysTheme.accentCyan.opacity(0.60)
+                                    : Color.clear,
+                                lineWidth: 1.0
                             )
                     )
                 }
@@ -264,7 +257,8 @@ struct HomeView: View {
     private func continueSection(tracks: [Track]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Lanjutkan")
-                .font(.title3.weight(.bold))
+                .font(AuroraTypography.sectionTitle)
+                .tracking(AuroraTypography.sectionTitleTracking)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 16)
 
@@ -317,14 +311,14 @@ struct HomeView: View {
     private func shelfSection(_ shelf: HomeShelf) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                if let subtitle = shelf.subtitle {
-                    Text(subtitle.uppercased())
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.8)
-                        .foregroundStyle(AuralysTheme.accentCyan)
+                if let subtitle = shelf.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(AuroraTypography.caption)
+                        .foregroundStyle(AuralysTheme.textSecondary)
                 }
                 Text(shelf.title)
-                    .font(.title3.weight(.bold))
+                    .font(AuroraTypography.sectionTitle)
+                    .tracking(AuroraTypography.sectionTitleTracking)
                     .foregroundStyle(.white)
             }
             .padding(.horizontal, 16)
@@ -342,10 +336,6 @@ struct HomeView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(AuralysTheme.cardSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(AuralysTheme.hairlineBorder, lineWidth: 0.6)
                 )
                 .padding(.horizontal, 16)
             } else {

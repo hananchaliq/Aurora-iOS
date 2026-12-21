@@ -20,7 +20,8 @@ struct ProfileHubView: View {
                 // Header Row
                 HStack {
                     Text("Kamu")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .font(AuroraTypography.screenTitle)
+                        .tracking(AuroraTypography.screenTitleTracking)
                         .foregroundStyle(.white)
 
                     Spacer()
@@ -75,7 +76,7 @@ struct ProfileHubView: View {
                     }
                     Divider().overlay(AuralysTheme.hairlineBorder).padding(.leading, 52)
 
-                    hubRow(icon: "sparkles", title: "Liquid Glass Settings", badge: "iOS 26") {
+                    hubRow(icon: "square.2.layers.3d", title: "Liquid Glass Settings", badge: nil) {
                         onOpenLiquidGlassSettings()
                     }
                     Divider().overlay(AuralysTheme.hairlineBorder).padding(.leading, 52)
@@ -87,10 +88,6 @@ struct ProfileHubView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(AuralysTheme.cardSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(AuralysTheme.hairlineBorder, lineWidth: 0.7)
                 )
                 .padding(.horizontal, 16)
 
@@ -229,10 +226,6 @@ struct ProfileHubView: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .fill(AuralysTheme.cardSurface)
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(AuralysTheme.hairlineBorder, lineWidth: 0.7)
-                    )
                 }
                 .padding(.horizontal, 16)
             }
@@ -265,7 +258,7 @@ struct ProfileHubView: View {
 
                 if let badge {
                     Text(badge)
-                        .font(.caption.weight(.medium))
+                        .font(.caption.monospacedDigit().weight(.medium))
                         .foregroundStyle(AuralysTheme.textTertiary)
                 }
 

@@ -205,7 +205,7 @@ struct AuroraTabIcon: View {
         }
     }
 
-    // MARK: - Kamu (Filled Person Silhouette)
+    // MARK: - Kamu (Person Silhouette: Crisp Outline <-> Filled Morph)
 
     private func drawPerson(
         in context: inout GraphicsContext,
@@ -214,7 +214,8 @@ struct AuroraTabIcon: View {
         sy: CGFloat,
         filled: Bool
     ) {
-        let headR: CGFloat = (filled ? 4.05 : 3.9) * min(sx, sy)
+        let scale = min(sx, sy)
+        let headR: CGFloat = (filled ? 4.05 : 3.65) * scale
         let headCenter = pt(12.0, 7.6)
         let headPath = Path(ellipseIn: CGRect(
             x: headCenter.x - headR,
@@ -222,25 +223,39 @@ struct AuroraTabIcon: View {
             width: headR * 2,
             height: headR * 2
         ))
-        context.fill(headPath, with: .color(tint))
 
-        var shoulders = Path()
         if filled {
+            context.fill(headPath, with: .color(tint))
+
+            var shoulders = Path()
             shoulders.move(to: pt(4.2, 19.25))
             shoulders.addCurve(to: pt(12.0, 13.65), control1: pt(4.2, 15.9), control2: pt(7.55, 13.65))
             shoulders.addCurve(to: pt(19.8, 19.25), control1: pt(16.45, 13.65), control2: pt(19.8, 15.9))
             shoulders.addCurve(to: pt(18.35, 20.6), control1: pt(19.8, 20.05), control2: pt(19.15, 20.6))
             shoulders.addLine(to: pt(5.65, 20.6))
             shoulders.addCurve(to: pt(4.2, 19.25), control1: pt(4.85, 20.6), control2: pt(4.2, 20.05))
+            shoulders.closeSubpath()
+            context.fill(shoulders, with: .color(tint))
         } else {
-            shoulders.move(to: pt(4.4, 19.2))
-            shoulders.addCurve(to: pt(12.0, 13.75), control1: pt(4.4, 15.95), control2: pt(7.65, 13.75))
-            shoulders.addCurve(to: pt(19.6, 19.2), control1: pt(16.35, 13.75), control2: pt(19.6, 15.95))
-            shoulders.addCurve(to: pt(18.2, 20.5), control1: pt(19.6, 19.95), control2: pt(18.98, 20.5))
-            shoulders.addLine(to: pt(5.8, 20.5))
-            shoulders.addCurve(to: pt(4.4, 19.2), control1: pt(5.02, 20.5), control2: pt(4.4, 19.95))
+            context.stroke(
+                headPath,
+                with: .color(tint),
+                style: StrokeStyle(lineWidth: 1.85 * scale)
+            )
+
+            var shoulders = Path()
+            shoulders.move(to: pt(4.6, 19.15))
+            shoulders.addCurve(to: pt(12.0, 13.95), control1: pt(4.6, 16.0), control2: pt(7.8, 13.95))
+            shoulders.addCurve(to: pt(19.4, 19.15), control1: pt(16.2, 13.95), control2: pt(19.4, 16.0))
+            shoulders.addCurve(to: pt(18.1, 20.3), control1: pt(19.4, 19.82), control2: pt(18.84, 20.3))
+            shoulders.addLine(to: pt(5.9, 20.3))
+            shoulders.addCurve(to: pt(4.6, 19.15), control1: pt(5.16, 20.3), control2: pt(4.6, 19.82))
+            shoulders.closeSubpath()
+            context.stroke(
+                shoulders,
+                with: .color(tint),
+                style: StrokeStyle(lineWidth: 1.85 * scale, lineCap: .round, lineJoin: .round)
+            )
         }
-        shoulders.closeSubpath()
-        context.fill(shoulders, with: .color(tint))
     }
 }

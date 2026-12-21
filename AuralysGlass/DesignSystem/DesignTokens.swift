@@ -38,6 +38,23 @@ enum AuralysTheme {
     static let lyricSpring = Animation.spring(response: 0.38, dampingFraction: 0.84)
 }
 
+/// Instagram / Threads-grade pure SF Pro typography scale (zero inconsistent `.rounded` headers).
+enum AuroraTypography {
+    static let screenTitle = Font.system(size: 28, weight: .bold, design: .default)
+    static let screenTitleTracking: CGFloat = -0.5
+
+    static let sectionTitle = Font.system(size: 20, weight: .bold, design: .default)
+    static let sectionTitleTracking: CGFloat = -0.35
+
+    static let cardTitle = Font.system(size: 15.5, weight: .semibold, design: .default)
+    static let cardTitleTracking: CGFloat = -0.15
+
+    static let body = Font.system(size: 15, weight: .regular, design: .default)
+    static let subhead = Font.system(size: 13.5, weight: .medium, design: .default)
+    static let caption = Font.system(size: 13, weight: .regular, design: .default)
+    static let micro = Font.system(size: 11.5, weight: .medium, design: .default)
+}
+
 enum Haptics {
     @MainActor
     static func light() {

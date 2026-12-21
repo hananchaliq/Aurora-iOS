@@ -229,15 +229,16 @@ struct StreakBannerCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("\(safeDays)")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .font(.system(size: 20, weight: .bold, design: .default))
+                        .monospacedDigit()
                         .foregroundStyle(.white)
                     Text("hari berturut-turut")
-                        .font(.subheadline.weight(.medium))
+                        .font(AuroraTypography.subhead)
                         .foregroundStyle(AuralysTheme.textSecondary)
                 }
 
                 Text(streakSubtitle(days: safeDays, litToday: isLit))
-                    .font(.caption)
+                    .font(AuroraTypography.caption)
                     .foregroundStyle(AuralysTheme.textTertiary)
                     .lineLimit(2)
             }
@@ -249,15 +250,6 @@ struct StreakBannerCard: View {
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(AuralysTheme.cardSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    isLit
-                        ? AuralysTheme.streakFlame.opacity(0.28)
-                        : AuralysTheme.hairlineBorder,
-                    lineWidth: 0.8
-                )
         )
     }
 
@@ -370,9 +362,8 @@ struct AddToPlaylistSheet: View {
 
                     // Inline Create New Playlist + Immediately Add Track
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("BUAT PLAYLIST BARU")
-                            .font(.caption2.weight(.bold))
-                            .tracking(0.8)
+                        Text("Buat playlist baru")
+                            .font(AuroraTypography.subhead.weight(.semibold))
                             .foregroundStyle(AuralysTheme.textSecondary)
 
                         HStack(spacing: 8) {
@@ -417,9 +408,8 @@ struct AddToPlaylistSheet: View {
 
                     // Existing Local Playlists
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("PLAYLIST KAMU")
-                            .font(.caption2.weight(.bold))
-                            .tracking(0.8)
+                        Text("Playlist kamu")
+                            .font(AuroraTypography.subhead.weight(.semibold))
                             .foregroundStyle(AuralysTheme.textSecondary)
 
                         if statsManager.localPlaylists.isEmpty {

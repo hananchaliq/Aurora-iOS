@@ -16,7 +16,8 @@ struct LiquidGlassSettingsView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Liquid Glass Settings")
-                            .font(.system(size: 24, weight: .bold, design: .rounded))
+                            .font(.system(size: 24, weight: .bold, design: .default))
+                            .tracking(-0.4)
                             .foregroundStyle(.white)
                         Text("Tahan & geser tombol navigasi di bawah untuk melihat refraksi kaca liquid")
                             .font(.caption)
@@ -36,11 +37,10 @@ struct LiquidGlassSettingsView: View {
                             .strokeBorder(AuralysTheme.hairlineBorder, lineWidth: 0.7)
                     )
 
-                    // Optik Liquid Loupe (iOS 26)
+                    // Optik Liquid Loupe
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("OPTIK LIQUID LOUPE (iOS 26)")
-                            .font(.caption2.weight(.bold))
-                            .tracking(0.9)
+                        Text("Optik Liquid Loupe")
+                            .font(AuroraTypography.subhead.weight(.semibold))
                             .foregroundStyle(AuralysTheme.textSecondary)
 
                         sliderRow(

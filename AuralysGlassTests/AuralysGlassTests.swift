@@ -219,8 +219,8 @@ final class AuroraTests: XCTestCase {
         XCTAssertEqual(config.barBlur, 7, accuracy: 0.001)
         XCTAssertEqual(config.tintOpacity, 38, accuracy: 0.001)
         XCTAssertEqual(config.saturation, 220, accuracy: 0.001)
-        XCTAssertEqual(config.loupePop, 1.06, accuracy: 0.001)
-        XCTAssertEqual(config.jelly, 0.70, accuracy: 0.001)
+        XCTAssertEqual(config.loupePop, 1.08, accuracy: 0.001)
+        XCTAssertEqual(config.jelly, 0.82, accuracy: 0.001)
         XCTAssertFalse(config.alwaysShowLens)
         XCTAssertFalse(config.overLight)
         XCTAssertEqual(config.labels, ["Beranda", "Cari", "Pustaka", "Kamu"])
@@ -1249,5 +1249,298 @@ final class AuroraTests: XCTestCase {
         }
         XCTAssertTrue(isPlayable, "Resolved audio stream must be playable by Apple AVFoundation")
         XCTAssertGreaterThan(loadedDuration.seconds, 60.0, "Teh Hijau duration should exceed 60 seconds")
+    }
+
+    // MARK: - Aurora v1.6.0 Upgrade Verification Tests
+
+    func testThemeAwareSmartShuffleRejectsOffThemeHistoryAndPrioritizesOnTheme() {
+        let phonkSeed = Track(
+            id: "phonk_seed",
+            title: "METAMORPHOSIS",
+            artist: "INTERWORLD",
+            durationSeconds: 143,
+            playCountEstimate: 350_000_000
+        )
+        let onThemeRadioPhonk = Track(
+            id: "phonk_radio",
+            title: "RAVE (Brazilian Phonk)",
+            artist: "Dxrk",
+            durationSeconds: 169,
+            playCountEstimate: 220_000_000
+        )
+        let onThemeHistoryPhonk = Track(
+            id: "phonk_hist",
+            title: "MURDER IN MY MIND (Phonk)",
+            artist: "KORDHELL",
+            durationSeconds: 145,
+            playCountEstimate: 410_000_000
+        )
+        let offThemeFrequentGalau = Track(
+            id: "galau_offtheme",
+            title: "Sial (Acoustic Ballad)",
+            artist: "Mahalini",
+            durationSeconds: 243,
+            playCountEstimate: 180_000_000
+        )
+        let offThemeCalmIndie = Track(
+            id: "indie_offtheme",
+            title: "Bertaut (Slowed)",
+            artist: "Nadin Amizah",
+            durationSeconds: 315,
+            playCountEstimate: 95_000_000
+        )
+
+        // Theme compatibility must strongly favor Phonk over calm Indo ballads
+        let phonkCompat = SmartQueueCurator.themeCompatibility(seed: phonkSeed, candidate: onThemeHistoryPhonk)
+        let galauCompat = SmartQueueCurator.themeCompatibility(seed: phonkSeed, candidate: offThemeFrequentGalau)
+        XCTAssertGreaterThanOrEqual(phonkCompat, 0.70)
+        XCTAssertLessThan(galauCompat, 0.30)
+
+        let curated = SmartQueueCurator.curateNextTracks(
+            context: SmartQueueCurator.Context(
+                seed: phonkSeed,
+                radioCandidates: [onThemeRadioPhonk],
+                ytMusicHistory: [offThemeFrequentGalau, onThemeHistoryPhonk],
+                likedTrackIDs: [offThemeFrequentGalau.id, offThemeCalmIndie.id],
+                localRecent: [offThemeCalmIndie],
+                recentlyPlayedSessionIDs: [],
+                localPlayCounts: [offThemeFrequentGalau.id: 42],
+                allowJitter: false
+            ),
+            limit: 10
+        )
+
+        let curatedIDs = curated.map(\.id)
+        XCTAssertTrue(curatedIDs.contains("phonk_radio"), "On-theme radio candidate must be included")
+        XCTAssertTrue(curatedIDs.contains("phonk_hist"), "Theme-coherent history track must be included")
+        XCTAssertFalse(curatedIDs.contains("galau_offtheme"), "Off-theme frequent pop ballad MUST be rejected")
+        XCTAssertFalse(curatedIDs.contains("indie_offtheme"), "Off-theme calm indie track MUST be rejected")
+    }
+
+    func testThemeProfileDoesNotFalsePositiveOnShortSubstrings() {
+        // "Bertaut Slowed Reverb" has "ed " inside "slowed " — must NOT be tagged jpopAnime / japanese!
+        let bertautSlowed = Track(
+            id: "fp_1",
+            title: "Bertaut Slowed Reverb",
+            artist: "Nadin Amizah",
+            durationSeconds: 310
+        )
+        let bertautProfile = SmartQueueCurator.themeProfile(for: bertautSlowed)
+        XCTAssertFalse(bertautProfile.clusters.contains(.jpopAnime), "Substring 'ed ' inside 'slowed' must not trigger jpopAnime")
+        XCTAssertNotEqual(bertautProfile.language, .japanese)
+
+        // "Hip Hop Pop Star" has "op " inside "hop "/"pop " — must NOT be tagged jpopAnime / japanese!
+        let hipHopPop = Track(
+            id: "fp_2",
+            title: "Hip Hop Pop Star",
+            artist: "DJ Sample",
+            durationSeconds: 205
+        )
+        let hipHopProfile = SmartQueueCurator.themeProfile(for: hipHopPop)
+        XCTAssertFalse(hipHopProfile.clusters.contains(.jpopAnime), "Substring 'op ' inside 'hop'/'pop' must not trigger jpopAnime")
+        XCTAssertNotEqual(hipHopProfile.language, .japanese)
+
+        // Genuine anime opening with whole-token OP + anime context MUST still classify as jpopAnime / japanese
+        let genuineAnime = Track(
+            id: "fp_3",
+            title: "Gurenge (Anime Opening OP)",
+            artist: "LiSA",
+            durationSeconds: 237
+        )
+        let animeProfile = SmartQueueCurator.themeProfile(for: genuineAnime)
+        XCTAssertTrue(animeProfile.clusters.contains(.jpopAnime))
+        XCTAssertEqual(animeProfile.language, .japanese)
+    }
+
+    func testSmartShuffleQueueSpacesIdenticalArtistsAndDeduplicates() {
+        let seed = Track(id: "t0", title: "Monokrom", artist: "Tulus", durationSeconds: 215)
+        let a1 = Track(id: "a1", title: "Hati-Hati di Jalan", artist: "Tulus", durationSeconds: 242)
+        let a2 = Track(id: "a2", title: "Interaksi", artist: "Tulus", durationSeconds: 195)
+        let b1 = Track(id: "b1", title: "Sial", artist: "Mahalini", durationSeconds: 243)
+        let c1 = Track(id: "c1", title: "Komang", artist: "Raim Laode", durationSeconds: 222)
+        let d1 = Track(id: "d1", title: "Separuh Aku", artist: "NOAH", durationSeconds: 268)
+
+        // Pass duplicates intentionally to verify deduplication
+        let input = [seed, a1, a2, a1, b1, c1, d1, b1]
+        let shuffled = SmartQueueCurator.smartShuffleQueue(
+            tracks: input,
+            currentTrack: seed,
+            ytMusicHistory: [a1, a2],
+            likedTrackIDs: [a1.id, a2.id],
+            recentlyPlayedSessionIDs: [],
+            allowJitter: false
+        )
+
+        XCTAssertEqual(shuffled.count, 6, "Duplicate tracks must be removed cleanly")
+        XCTAssertEqual(Set(shuffled.map(\.id)).count, 6)
+        XCTAssertEqual(shuffled.first?.id, seed.id)
+
+        // No two consecutive tracks should share the identical primary artist when diverse artists exist
+        for i in 1..<shuffled.count {
+            let prevKey = SmartQueueCurator.primaryArtistKey(shuffled[i - 1].artist)
+            let currKey = SmartQueueCurator.primaryArtistKey(shuffled[i].artist)
+            XCTAssertNotEqual(prevKey, currKey, "Adjacent tracks at \(i - 1) and \(i) clumped same artist '\(currKey)'")
+        }
+    }
+
+    func testUpgradedLRCParserOffsetColonELRCArtistSplitAndGuardedScaling() {
+        // 1. [offset:+500] shifts timestamps 0.5s earlier, [mm:ss:xx] colon centiseconds, ELRC <mm:ss.xx> parsing/stripping,
+        //    trailing blank suppression, and instrumental breather (>= 5s gap) retention.
+        let sampleELRC = """
+        [offset:+500]
+        [00:05:50]<00:05.50>Hello <00:06.20>world
+        [00:08.00]
+        [00:10.00]Short blank before this must vanish
+        [00:12.00]
+        [00:19.00]Instrumental breather before this stays
+        [00:24.00]
+        """
+        let parsed = LRCParser.parse(sampleELRC)
+        XCTAssertEqual(parsed.count, 4)
+        XCTAssertEqual(parsed[0].timeSeconds ?? -1, 5.0, accuracy: 0.01)
+        XCTAssertEqual(parsed[0].text, "Hello world", "Raw ELRC <mm:ss.xx> tags must be stripped from text")
+        XCTAssertEqual(parsed[0].wordCues?.count, 2)
+        XCTAssertEqual(parsed[0].wordCues?[0].timeSeconds ?? -1, 5.0, accuracy: 0.01)
+        XCTAssertEqual(parsed[0].wordCues?[1].timeSeconds ?? -1, 5.7, accuracy: 0.01)
+        XCTAssertEqual(parsed[1].text, "Short blank before this must vanish")
+        XCTAssertEqual(parsed[2].text, "•••", "Gap >= 5.0s between lyrics should keep breather marker")
+        XCTAssertEqual(parsed[3].text, "Instrumental breather before this stays")
+        // Trailing blank at [00:24.00] must NOT produce a trailing "•••"
+        XCTAssertNotEqual(parsed.last?.text, "•••")
+
+        // 2. Artist cleaning preserves `&` bands/duets & strips VEVO / Topic / Official / Records
+        XCTAssertEqual(LRCParser.cleanArtist("Simon & Garfunkel - Topic"), "Simon & Garfunkel")
+        XCTAssertEqual(LRCParser.cleanArtist("Taylor SwiftVEVO"), "Taylor Swift")
+        XCTAssertEqual(LRCParser.cleanArtist("Dewa 19 Official Records"), "Dewa 19")
+
+        // 3. "Artist - Title" splitting works without breaking hyphenated titles
+        let split = LRCParser.splitArtistAndTitle(
+            rawTitle: "The Weeknd - Blinding Lights (Official Music Video)",
+            rawArtist: "Random Uploader"
+        )
+        XCTAssertEqual(split.artist, "The Weeknd")
+        XCTAssertEqual(split.title, "Blinding Lights")
+
+        let hyphenated = LRCParser.splitArtistAndTitle(
+            rawTitle: "Hati-Hati di Jalan",
+            rawArtist: "Tulus"
+        )
+        XCTAssertEqual(hyphenated.title, "Hati-Hati di Jalan")
+        XCTAssertEqual(hyphenated.artist, "Tulus")
+
+        // 4. Deterministic ordered search queries
+        let q1 = LRCParser.buildSearchQueries(rawTitle: "The Weeknd - Blinding Lights", rawArtist: "The Weeknd")
+        let q2 = LRCParser.buildSearchQueries(rawTitle: "The Weeknd - Blinding Lights", rawArtist: "The Weeknd")
+        XCTAssertEqual(q1, q2, "Search queries must be strictly deterministic")
+        XCTAssertEqual(q1.first, "Blinding Lights The Weeknd")
+
+        // 5. Guarded scaling MUST NOT stretch normal (non-speed-modified) music videos
+        let baseLines = [
+            LyricLine(id: 0, timeSeconds: 10.0, text: "First"),
+            LyricLine(id: 1, timeSeconds: 100.0, text: "Second")
+        ]
+        let normalResult = LRCParser.scaleSyncedLinesIfNeeded(
+            baseLines,
+            trackTitle: "Blinding Lights (Official Video)",
+            lrcDuration: 200,
+            trackDuration: 260
+        )
+        XCTAssertEqual(normalResult[1].timeSeconds ?? 0, 100.0, accuracy: 0.001, "Normal tracks must NEVER be stretched")
+
+        let slowedResult = LRCParser.scaleSyncedLinesIfNeeded(
+            baseLines,
+            trackTitle: "Blinding Lights (Slowed + Reverb)",
+            lrcDuration: 200,
+            trackDuration: 240
+        )
+        XCTAssertEqual(slowedResult[1].timeSeconds ?? 0, 120.0, accuracy: 0.1, "Slowed tracks should scale proportionally")
+
+        // 8D Audio and standalone Reverb (without Slowed/Sped Up/Nightcore) must NOT scale timestamps
+        XCTAssertFalse(LRCParser.isSpeedModifiedTrackTitle("Blinding Lights (8D Audio)"))
+        XCTAssertFalse(LRCParser.isSpeedModifiedTrackTitle("Blinding Lights (Reverb)"))
+
+        // 6. Multi-timestamp ELRC chorus line shifts word cues to each timestamp occurrence
+        let multiELRC = "[00:10.00][01:10.00]<00:10.00>Chorus <00:11.00>line"
+        let multiParsed = LRCParser.parse(multiELRC)
+        XCTAssertEqual(multiParsed.count, 2)
+        XCTAssertEqual(multiParsed[0].wordCues?[1].timeSeconds ?? -1, 11.0, accuracy: 0.01)
+        XCTAssertEqual(multiParsed[1].wordCues?[0].timeSeconds ?? -1, 70.0, accuracy: 0.01)
+        XCTAssertEqual(multiParsed[1].wordCues?[1].timeSeconds ?? -1, 71.0, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testLibraryTrackCountExtractionIgnoresAlbumYear() {
+        XCTAssertEqual(LibraryView.extractTrackCount(from: "Album • Tulus • 2024 • 11 lagu"), 11)
+        XCTAssertEqual(LibraryView.extractTrackCount(from: "Album • Tulus • 2024"), 0)
+        XCTAssertEqual(LibraryView.extractTrackCount(from: "Playlist • 48 tracks"), 48)
+        XCTAssertEqual(LibraryView.extractTrackCount(from: "Playlist • 12"), 12)
+    }
+
+    @MainActor
+    func testLiquidLoupePhysicsRubberBandOverscrollAndZeroWaterRipple() {
+        // Asymptotic rubber-band curve: monotonic, odd-symmetric, strictly bounded < maxTravel, NaN-safe
+        XCTAssertEqual(LiquidLoupePhysics.rubberBandOffset(forRawOverscroll: 0, maxTravel: 12), 0, accuracy: 0.0001)
+        XCTAssertEqual(LiquidLoupePhysics.rubberBandOffset(forRawOverscroll: .nan, maxTravel: 12), 0, accuracy: 0.0001)
+        XCTAssertEqual(LiquidLoupePhysics.rubberBandOffset(forRawOverscroll: .infinity, maxTravel: 12), 0, accuracy: 0.0001)
+        let smallPull = LiquidLoupePhysics.rubberBandOffset(forRawOverscroll: 15, maxTravel: 12)
+        let bigPull = LiquidLoupePhysics.rubberBandOffset(forRawOverscroll: 150, maxTravel: 12)
+        let negPull = LiquidLoupePhysics.rubberBandOffset(forRawOverscroll: -15, maxTravel: 12)
+        XCTAssertGreaterThan(smallPull, 0)
+        XCTAssertGreaterThan(bigPull, smallPull)
+        XCTAssertLessThan(bigPull, 12.0)
+        XCTAssertEqual(negPull, -smallPull, accuracy: 0.0001)
+
+        // Pulling past edges updates physics cleanly & settles on cancelActiveTouch without waking on mini press
+        let physics = LiquidLoupePhysics(initialTabIndex: 0)
+        physics.updateTrackWidth(360)
+        physics.handleDragChanged(localX: 20) { _ in }
+        physics.handleDragChanged(localX: -60) { _ in }
+        XCTAssertTrue(physics.wantsLoupeRender)
+        physics.cancelActiveTouch()
+        XCTAssertNil(physics.hoveredIndex)
+        XCTAssertEqual(physics.barElasticScaleX, 1.0, accuracy: 0.05)
+    }
+
+    func testInnerTubeAndroidVRProfileAndUnauthenticatedGuard() {
+        let vr = InnerTubeClientProfile.androidVR
+        XCTAssertEqual(vr.clientId, "28")
+        XCTAssertEqual(vr.clientVersion, "1.60.19")
+        XCTAssertEqual(vr.baseURL, "https://www.youtube.com/youtubei/v1")
+        XCTAssertFalse(vr.loginSupported)
+        XCTAssertFalse(vr.requiresVisitorData)
+        XCTAssertTrue(vr.userAgent.contains("com.google.android.apps.youtube.vr.oculus/1.60.19"))
+
+        let ctx = vr.clientContext()
+        XCTAssertEqual(ctx["clientName"] as? String, "ANDROID_VR")
+        XCTAssertEqual(ctx["deviceMake"] as? String, "Oculus")
+        XCTAssertEqual(ctx["deviceModel"] as? String, "Quest 3")
+        XCTAssertEqual(ctx["osName"] as? String, "Android")
+        XCTAssertEqual(ctx["osVersion"] as? String, "12L")
+
+        // Strictly unauthenticated profiles MUST NEVER emit Cookie, Authorization, Origin, or Referer
+        let fakeSession = YTMusicSession(
+            cookies: ["SAPISID": "UNITTEST_DUMMY_VAL", "SID": "DUMMY_SID"],
+            updatedAt: Date(),
+            profile: nil
+        )
+        let unauthenticatedProfiles: [InnerTubeClientProfile] = [
+            .visionOS01, .visionOS102, .iosProducer, .ios, .androidVR
+        ]
+        for profile in unauthenticatedProfiles {
+            XCTAssertFalse(profile.loginSupported)
+            let headers = profile.defaultHeaders(session: fakeSession)
+            XCTAssertNil(headers["Cookie"], "\(profile) must not send Cookie")
+            XCTAssertNil(headers["Authorization"], "\(profile) must not send Authorization")
+            XCTAssertNil(headers["Origin"], "\(profile) must not send Origin")
+            XCTAssertNil(headers["Referer"], "\(profile) must not send Referer")
+        }
+
+        // Only .webRemix sends auth + Origin/Referer when signed-in
+        let webHeaders = InnerTubeClientProfile.webRemix.defaultHeaders(session: fakeSession)
+        XCTAssertTrue(InnerTubeClientProfile.webRemix.loginSupported)
+        XCTAssertNotNil(webHeaders["Cookie"])
+        XCTAssertNotNil(webHeaders["Authorization"])
+        XCTAssertEqual(webHeaders["Origin"], "https://music.youtube.com")
+        XCTAssertEqual(webHeaders["Referer"], "https://music.youtube.com/")
     }
 }

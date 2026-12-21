@@ -81,12 +81,22 @@ struct LiquidDockNativeGlassLayer: View {
 
             VStack(spacing: LiquidLoupePhysics.dockGap) {
                 if player.currentTrack != nil {
-                    glassCapsule(width: dockW, height: LiquidLoupePhysics.miniHeight)
-                        .scaleEffect(physics.miniPressScale)
-                        .offset(x: miniSwipeOffsetX * 0.3)
+                    glassCapsule(
+                        width: dockW,
+                        height: LiquidLoupePhysics.miniHeight,
+                        ambientTint: player.dominantArtworkColor
+                    )
+                    .scaleEffect(physics.miniPressScale)
+                    .offset(x: physics.miniSwipeOffsetX * 0.3)
                 }
 
                 glassCapsule(width: dockW, height: LiquidLoupePhysics.barHeight)
+                    .scaleEffect(
+                        x: physics.barElasticScaleX * physics.barTapScale,
+                        y: physics.barElasticScaleY * physics.barTapScale,
+                        anchor: .center
+                    )
+                    .offset(x: physics.barOverscrollX)
             }
             .padding(.bottom, bottomM)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
@@ -94,7 +104,7 @@ struct LiquidDockNativeGlassLayer: View {
         .allowsHitTesting(false)
     }
 
-    private func glassCapsule(width: CGFloat, height: CGFloat) -> some View {
+    private func glassCapsule(width: CGFloat, height: CGFloat, ambientTint: Color? = nil) -> some View {
         let overLight = glassConfig.overLight
         let rawTint = min(0.82, max(0.08, glassConfig.tintOpacity / 100.0))
         // Layer subtly over UIBlurEffect so translucent colors remain vivid without muddy grey buildup
@@ -127,6 +137,22 @@ struct LiquidDockNativeGlassLayer: View {
 
                 Capsule()
                     .fill(tintColor.opacity(tintFillOpacity))
+
+                // Restrained artwork-derived ambient tint exclusively on the Mini-Player (readability >= 4.5:1)
+                if let ambientTint {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    ambientTint.opacity(overLight ? 0.10 : 0.16),
+                                    ambientTint.opacity(overLight ? 0.04 : 0.08),
+                                    Color.clear
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                }
 
                 // Subtle Apple glass top-to-bottom optical volume depth
                 Capsule()
@@ -194,14 +220,16 @@ struct LiquidDockVisualLayer: View {
             VStack(spacing: LiquidLoupePhysics.dockGap) {
                 if let track = player.currentTrack {
                     miniPlayerVisual(track: track, width: dockW)
-                        .offset(x: miniSwipeOffsetX * 0.3)
-                        .animation(
-                            physics.isMiniPlayerPressed ? nil : .spring(response: 0.30, dampingFraction: 0.72),
-                            value: miniSwipeOffsetX
-                        )
+                        .offset(x: physics.miniSwipeOffsetX * 0.3)
                 }
 
                 navbarVisual(dockWidth: dockW)
+                    .scaleEffect(
+                        x: physics.barElasticScaleX * physics.barTapScale,
+                        y: physics.barElasticScaleY * physics.barTapScale,
+                        anchor: .center
+                    )
+                    .offset(x: physics.barOverscrollX)
             }
             .padding(.bottom, bottomM)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
@@ -223,26 +251,16 @@ struct LiquidDockVisualLayer: View {
             ? min(max(player.currentTime / player.duration, 0), 1)
             : 0
 
-        return ZStack(alignment: .top) {
-            // Thin crisp white progress line along the TOP edge (exact match to Reference Video!)
-            GeometryReader { barGeo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(primaryFG.opacity(0.14))
-                    Capsule()
-                        .fill(primaryFG.opacity(0.92))
-                        .frame(width: max(6, barGeo.size.width * progress))
-                }
-            }
-            .frame(height: 2.2)
-            .padding(.horizontal, 26)
-            .padding(.top, 2.5)
-
+        return ZStack(alignment: .bottom) {
             // Artwork + Title/Artist + Heart + Luminous White Play/Pause + Next
             HStack(spacing: 10) {
                 ZStack(alignment: .bottomTrailing) {
                     CachedArtworkView(url: track.thumbnailURL, cornerRadius: 10, maxPixelSize: 160)
                         .frame(width: 42, height: 42)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                        )
                     if player.isPlaying {
                         LiveAudioVisualizerBars(
                             isPlaying: player.isPlaying,
@@ -303,11 +321,26 @@ struct LiquidDockVisualLayer: View {
                 }
             }
             .padding(.horizontal, 11)
+            .padding(.bottom, 2)
             .frame(maxHeight: .infinity)
+
+            // Clean bottom hairline progress bar hugging the pill bottom curve
+            GeometryReader { barGeo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(primaryFG.opacity(0.14))
+                    Capsule()
+                        .fill(primaryFG.opacity(0.90))
+                        .frame(width: max(progress > 0 ? 6 : 0, barGeo.size.width * progress))
+                }
+            }
+            .frame(height: 2.0)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 1.5)
         }
         .frame(width: width, height: LiquidLoupePhysics.miniHeight)
-        .scaleEffect(physics.miniPressScale)
         .clipShape(Capsule())
+        .scaleEffect(physics.miniPressScale)
     }
 
     // MARK: - Bottom Navbar Layer 2 Visuals (Borderless Resting Pill + 4 Vector Tabs)
@@ -431,6 +464,7 @@ struct LiquidDockHitOverlay: View {
                                 physics.setMiniPlayerPressed(true)
                             }
                             if abs(value.translation.width) > 12 && abs(value.translation.width) > abs(value.translation.height) {
+                                physics.setMiniSwipeOffset(value.translation.width, animated: false)
                                 miniSwipeOffsetX = value.translation.width
                                 bridge.miniSwipeOffsetX = value.translation.width
                             }
@@ -452,21 +486,17 @@ struct LiquidDockHitOverlay: View {
                                 Haptics.light()
                                 player.skipPrevious()
                             }
+                            physics.setMiniSwipeOffset(0, animated: true)
                             bridge.miniSwipeOffsetX = 0
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.72)) {
-                                miniSwipeOffsetX = 0
-                            }
+                            miniSwipeOffsetX = 0
                         }
                 )
                 .onChange(of: isMiniGestureActive) { _, active in
                     if !active {
                         physics.setMiniPlayerPressed(false)
+                        physics.setMiniSwipeOffset(0, animated: true)
                         bridge.miniSwipeOffsetX = 0
-                        if miniSwipeOffsetX != 0 {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.72)) {
-                                miniSwipeOffsetX = 0
-                            }
-                        }
+                        miniSwipeOffsetX = 0
                     }
                 }
                 .accessibilityElement()

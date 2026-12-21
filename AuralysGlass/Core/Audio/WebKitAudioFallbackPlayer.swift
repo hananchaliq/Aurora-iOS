@@ -169,7 +169,7 @@ final class WebKitAudioFallbackPlayer: NSObject, WKScriptMessageHandler, WKNavig
             }
             var cur = isFinite(m.currentTime) ? m.currentTime : 0;
             var dur = isFinite(m.duration) ? m.duration : 0;
-            var playing = !userPaused && !m.ended && (!m.paused || m.readyState < 2);
+            var playing = !userPaused && !m.ended && !m.paused && m.readyState >= 2;
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.auroraAudio) {
               window.webkit.messageHandlers.auroraAudio.postMessage({
                 type: 'tick',

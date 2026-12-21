@@ -17,7 +17,7 @@ struct AuroraReleaseUpdate: Equatable, Sendable {
 @Observable
 @MainActor
 final class AuroraUpdateChecker {
-    static let currentVersion = "1.5.0"
+    static let currentVersion = "1.6.0"
     static let releasesEndpoint = "https://aurora.naan.my.id/api/releases"
 
     private static let lastCheckDefaultsKey = "aurora_update_last_check_ts_v1"
@@ -35,7 +35,7 @@ final class AuroraUpdateChecker {
         availableUpdate != nil && !isDismissed
     }
 
-    static var resolvedCurrentVersion: String {
+    nonisolated static var resolvedCurrentVersion: String {
         if let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return bundleVersion

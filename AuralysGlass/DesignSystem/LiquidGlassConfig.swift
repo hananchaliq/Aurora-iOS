@@ -1,24 +1,24 @@
 import Foundation
 import Observation
 
-/// Optical Liquid Glass configuration matching the user's exact reference settings (v1.4.0):
+/// Optical Liquid Glass configuration calibrated for Aurora v1.6.0 (WA/IG iOS 26 elastic springs):
 /// Refraksi Kaca = 13, Chromatic Aberration = 6, Lebar Bevel = 20%, Blur Navbar = 7px,
-/// Tint Opacity = 38%, Saturation = 220%, Ukuran Keluar Lensa (Pop) = 1.06x,
-/// Elastisitas Jelly Motion = 0.70, Tampilkan Lensa Terus = OFF, Mode Terang = OFF.
+/// Tint Opacity = 38%, Saturation = 220%, Ukuran Keluar Lensa (Pop) = 1.08x,
+/// Elastisitas Jelly Motion = 0.82, Tampilkan Lensa Terus = OFF, Mode Terang = OFF.
 @Observable
 @MainActor
 final class LiquidGlassConfig {
     private static let storageKey = "aurora_liquid_glass_config_v5"
 
-    // Exact defaults locked to classic v1.4.0 Liquid Glass reference
+    // Calibrated v1.6.0 Liquid Glass reference defaults
     static let defaultRefraction: Double = 13
     static let defaultChromatic: Double = 6
     static let defaultBezelWidth: Double = 20
     static let defaultBarBlur: Double = 7
     static let defaultTintOpacity: Double = 38
     static let defaultSaturation: Double = 220
-    static let defaultLoupePop: Double = 1.06
-    static let defaultJelly: Double = 0.70
+    static let defaultLoupePop: Double = 1.08
+    static let defaultJelly: Double = 0.82
     static let defaultAlwaysShowLens: Bool = false
     static let defaultOverLight: Bool = false
     static let defaultAutoDriftBg: Bool = true

@@ -71,7 +71,7 @@ struct QueueSheetView: View {
                     .listRowBackground(AuralysTheme.cardSurface)
 
                     if !player.queue.isEmpty {
-                        Section("Antrean (\(player.queue.count) lagu)") {
+                        Section {
                             ForEach(queueRows) { row in
                                 let index = row.index
                                 let track = row.track
@@ -90,16 +90,12 @@ struct QueueSheetView: View {
                                                 .lineLimit(1)
 
                                             if isSmartPick {
-                                                HStack(spacing: 2) {
-                                                    Image(systemName: "sparkles")
-                                                        .font(.system(size: 8.5, weight: .bold))
-                                                    Text("Smart")
-                                                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                                                }
-                                                .foregroundStyle(.black)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(AuralysTheme.accentMint, in: Capsule())
+                                                Text("Smart")
+                                                    .font(.system(size: 9.5, weight: .bold, design: .default))
+                                                    .foregroundStyle(.black)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(AuralysTheme.accentMint, in: Capsule())
                                             }
                                         }
                                         Text(track.artist)
@@ -126,6 +122,9 @@ struct QueueSheetView: View {
                             .onDelete { offsets in
                                 player.removeQueueItem(at: offsets)
                             }
+                        } header: {
+                            Text("Antrean (\(player.queue.count) lagu)")
+                                .monospacedDigit()
                         }
                         .listRowBackground(AuralysTheme.cardSurface)
                     }

@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
+import os
 import SwiftUI
 import UIKit
 
@@ -9,7 +10,16 @@ import UIKit
 @MainActor
 final class AudioPlayerEngine {
     // MARK: - Playback State
-    private(set) var currentTrack: Track?
+    private(set) var currentTrack: Track? {
+        didSet {
+            let hasTrack = (currentTrack != nil)
+            actionableTrackLock.withLock { $0 = hasTrack }
+            if !hasTrack {
+                dominantArtworkColor = nil
+            }
+        }
+    }
+    private(set) var dominantArtworkColor: Color?
     private(set) var queue: [Track] = []
     private(set) var currentIndex: Int = 0
     private(set) var isPlaying = false
@@ -41,13 +51,24 @@ final class AudioPlayerEngine {
     }
     var isShuffleEnabled: Bool {
         get { shuffleMode != .off }
-        set { shuffleMode = newValue ? .smart : .off }
+        set { setShuffleMode(newValue ? .smart : .off) }
     }
     private(set) var smartInjectedTrackIDs: Set<String> = []
     private(set) var shuffleToastMessage: String?
     private var shuffleToastTask: Task<Void, Never>?
-    var repeatMode: RepeatMode = .off
+    var repeatMode: RepeatMode = .off {
+        didSet {
+            UserDefaults.standard.set(repeatMode.rawValue, forKey: "aurora_repeat_mode")
+            schedulePrewarmNextTracks()
+        }
+    }
     var autoplayEnabled = true
+    var mixAudioInBackground: Bool = true {
+        didSet {
+            UserDefaults.standard.set(mixAudioInBackground, forKey: "aurora_mix_audio_in_background")
+            configureAudioSession(force: true)
+        }
+    }
     var autoSyncAccount = true {
         didSet { UserDefaults.standard.set(autoSyncAccount, forKey: "aurora_auto_sync") }
     }
@@ -72,7 +93,16 @@ final class AudioPlayerEngine {
             applyRateAndPitch()
         }
     }
-    var lyricsTimingOffsetSeconds: Double = 0.0
+    var lyricsTimingOffsetSeconds: Double = 0.0 {
+        didSet {
+            let clamped = max(-2.5, min(2.5, lyricsTimingOffsetSeconds))
+            if abs(clamped - lyricsTimingOffsetSeconds) > 0.0001 {
+                lyricsTimingOffsetSeconds = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "aurora_lyrics_timing_offset")
+        }
+    }
     var crossfadeSeconds: Double = 0.0 {
         didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: "aurora_crossfade_sec") }
     }
@@ -130,25 +160,41 @@ final class AudioPlayerEngine {
     }
     var isPlayerExpanded = false
 
-    /// Combined YouTube Music account history (`FEmusic_history` + "Dengarkan lagi / Listen again" + Liked + Top local)
+    /// Combined YouTube Music account history (`FEmusic_history` + "Dengarkan lagi / Listen again" + Liked).
+    /// Intentionally decoupled from `statsManager.topTracks` so hyper-played local songs never hijack unrelated themes.
     var combinedYTMusicHistory: [Track] {
         var merged: [Track] = []
         var seen = Set<String>()
         for t in ytMusicHistory where seen.insert(t.id).inserted { merged.append(t) }
         for t in syncedLikedSongs where seen.insert(t.id).inserted { merged.append(t) }
-        if let top = statsManager?.topTracks {
-            for stat in top where seen.insert(stat.track.id).inserted { merged.append(stat.track) }
-        }
         return merged
+    }
+
+    private var localPlayCountMap: [String: Int] {
+        guard let stats = statsManager?.trackStats else { return [:] }
+        return Dictionary(stats.map { ($0.track.id, $0.playCount) }, uniquingKeysWith: max)
+    }
+
+    var activeQueueContextLabel: String {
+        if isPlayingOffline {
+            return "Koleksi Offline"
+        }
+        switch queueSource {
+        case .playlist: return "Dari Playlist"
+        case .library: return "Dari Pustaka"
+        case .search: return "Dari Pencarian"
+        case .home: return "Memutar Sekarang"
+        }
     }
 
     // MARK: - Sleep Timer
     private(set) var sleepTimerRemainingSeconds: Int?
     private var sleepTimerTask: Task<Void, Never>?
 
-    // MARK: - Internal AVPlayer + Zero-Gap Pre-Buffer + Failover Plumbing
+    // MARK: - Internal AVPlayer + Zero-Gap Pre-Buffer + Smooth Volume Fade Plumbing
     private let player = AVPlayer()
     private let webKitFallback = WebKitAudioFallbackPlayer()
+    nonisolated private let actionableTrackLock = OSAllocatedUnfairLock(initialState: false)
     private var isUsingWebKitFallback = false
     private var timeObserver: Any?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -158,21 +204,42 @@ final class AudioPlayerEngine {
     private var stalledObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var mediaServicesResetObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
     private var startupWatchdogTask: Task<Void, Never>?
+    private var stallRecoveryTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
+    private var shuffleEnrichTask: Task<Void, Never>?
     private var activeSyncTask: Task<Void, Never>?
     private var cloudSyncDebounceTask: Task<Void, Never>?
     private var userRequestedPause = false
+
+    // Smooth Spotify-style pause fade-out / resume fade-in / track transition state
+    private var volumeFadeToken: UInt64 = 0
+    private var isVolumeFading = false
+    private var volumeFadeTask: Task<Void, Never>?
+    private var trackSwapTask: Task<Void, Never>?
+    private var pendingSwapIndex: Int?
+    private var shouldFadeInCurrentItem = false
+
+    // Background audio session & interruption resilience
+    private var isAudioSessionConfigured = false
+    private var lastAppliedMixOption: Bool?
+    private var wasPlayingBeforeInterruption = false
+
+    // Lyrics duration-race guard
+    private var lyricsFetchedDurationSeconds: Double = 0
+    private var hasRetriedLyricsWithResolvedDuration = false
 
     // Instant Zero-Gap pre-buffered next track
     private var prewarmedTrackID: String?
     private var prewarmedItem: AVPlayerItem?
     private var prewarmedPlan: ResolvedPlaybackPlan?
 
-    // Smart Shuffle session memory (never repeats recent 12 tracks)
+    // Smart Shuffle session memory (never repeats recent 50 tracks)
     private var playedSessionHistory: [String] = []
+    private var manuallyEnqueuedTrackIDs: Set<String> = []
 
     private var activeCandidates: [ResolvedAudioStream] = []
     private var activeCandidateIndex: Int = 0
@@ -258,8 +325,19 @@ final class AudioPlayerEngine {
            let savedShuffle = ShuffleMode(rawValue: defaults.integer(forKey: "aurora_shuffle_mode")) {
             self.shuffleMode = savedShuffle
         }
+        if defaults.object(forKey: "aurora_repeat_mode") != nil,
+           let savedRepeat = RepeatMode(rawValue: defaults.integer(forKey: "aurora_repeat_mode")) {
+            self.repeatMode = savedRepeat
+        }
+        if defaults.object(forKey: "aurora_mix_audio_in_background") != nil {
+            self.mixAudioInBackground = defaults.bool(forKey: "aurora_mix_audio_in_background")
+        }
+        if defaults.object(forKey: "aurora_lyrics_timing_offset") != nil {
+            let savedOffset = defaults.double(forKey: "aurora_lyrics_timing_offset")
+            self.lyricsTimingOffsetSeconds = max(-2.5, min(2.5, savedOffset))
+        }
 
-        configureAudioSession()
+        configureAudioSession(force: true)
         configureTimeObserver()
         configureRemoteCommands()
         configureNotifications()
@@ -410,70 +488,135 @@ final class AudioPlayerEngine {
         source: QueueSource? = nil,
         startPaused: Bool = false
     ) {
-        invalidatePrewarmedNext()
-
         // Search playback MUST NEVER trap the user in raw unrelated search results:
         // seed purely from the tapped song so Radio / Smart Shuffle weaves vibe-matched tracks!
         if source == .search {
-            queueSource = .search
-            isPlaylistContext = false
-            smartInjectedTrackIDs = []
-            originalPlaylistOrder = []
-            queue = [track]
-            currentIndex = 0
-            startLoadingTrack(track, forceRefresh: false, startPaused: startPaused)
+            transitionToTrack(
+                track,
+                forceRefresh: false,
+                startPaused: startPaused,
+                fadeOutCurrent: !startPaused,
+                targetIndex: nil
+            ) {
+                self.invalidatePrewarmedNext()
+                self.shuffleEnrichTask?.cancel()
+                self.shuffleEnrichTask = nil
+                self.manuallyEnqueuedTrackIDs.removeAll()
+                self.queueSource = .search
+                self.isPlaylistContext = false
+                self.smartInjectedTrackIDs = []
+                self.originalPlaylistOrder = [track]
+                self.queue = [track]
+                self.currentIndex = 0
+            }
             return
         }
 
         if let newQueue, !newQueue.isEmpty {
+            let cleanQueue = deduplicatedTracks(newQueue)
             let resolvedSource: QueueSource = source ?? (fromPlaylist ? .playlist : .home)
-            queueSource = resolvedSource
-            isPlaylistContext = (resolvedSource == .playlist)
-            smartInjectedTrackIDs = []
-            originalPlaylistOrder = isPlaylistContext ? newQueue : []
+            let nextQueue: [Track]
+            let nextIndex: Int
 
             switch shuffleMode {
             case .off:
-                queue = newQueue
-                currentIndex = newQueue.firstIndex(where: { $0.id == track.id }) ?? 0
+                if cleanQueue.contains(where: { $0.id == track.id }) {
+                    nextQueue = cleanQueue
+                    nextIndex = cleanQueue.firstIndex(where: { $0.id == track.id }) ?? 0
+                } else {
+                    nextQueue = [track] + cleanQueue
+                    nextIndex = 0
+                }
             case .standard:
-                let remaining = newQueue.filter { $0.id != track.id }.shuffled()
-                queue = [track] + remaining
-                currentIndex = 0
+                let remaining = cleanQueue.filter { $0.id != track.id }.shuffled()
+                nextQueue = [track] + remaining
+                nextIndex = 0
             case .smart:
-                let candidatePool: [Track] = isPlaylistContext
-                    ? newQueue
-                    : Array((newQueue + combinedYTMusicHistory).prefix(60))
-                queue = SmartQueueCurator.smartShuffleQueue(
-                    tracks: candidatePool,
+                nextQueue = SmartQueueCurator.smartShuffleQueue(
+                    tracks: cleanQueue.contains(where: { $0.id == track.id }) ? cleanQueue : ([track] + cleanQueue),
                     currentTrack: track,
                     ytMusicHistory: combinedYTMusicHistory,
                     likedTrackIDs: likedTrackIDs,
-                    recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                    recentlyPlayedSessionIDs: Set(playedSessionHistory),
+                    localPlayCounts: localPlayCountMap
                 )
-                currentIndex = 0
+                nextIndex = 0
             }
-        } else if let existingIdx = queue.firstIndex(where: { $0.id == track.id }) {
-            // Preserve existing playlist / smart-shuffle context when jumping inside current queue
-            currentIndex = existingIdx
-        } else {
-            queueSource = source ?? .home
-            isPlaylistContext = false
-            smartInjectedTrackIDs = []
-            originalPlaylistOrder = []
-            queue = [track]
-            currentIndex = 0
+
+            transitionToTrack(
+                track,
+                forceRefresh: false,
+                startPaused: startPaused,
+                fadeOutCurrent: !startPaused,
+                targetIndex: nil
+            ) {
+                self.invalidatePrewarmedNext()
+                self.shuffleEnrichTask?.cancel()
+                self.shuffleEnrichTask = nil
+                self.manuallyEnqueuedTrackIDs.removeAll()
+                self.queueSource = resolvedSource
+                self.isPlaylistContext = (resolvedSource == .playlist)
+                self.smartInjectedTrackIDs = []
+                // Always preserve clean original order for EVERY multi-track context (Home, Library, Liked, Offline, History, Playlist)
+                self.originalPlaylistOrder = cleanQueue
+                self.queue = nextQueue
+                self.currentIndex = nextIndex
+            }
+            return
         }
 
-        startLoadingTrack(track, forceRefresh: false, startPaused: startPaused)
+        if let existingIdx = queue.firstIndex(where: { $0.id == track.id }) {
+            // Preserve existing playlist / smart-shuffle context when jumping inside current queue
+            transitionToTrack(
+                track,
+                forceRefresh: false,
+                startPaused: startPaused,
+                fadeOutCurrent: !startPaused,
+                targetIndex: existingIdx
+            ) {
+                self.invalidatePrewarmedNext()
+                self.shuffleEnrichTask?.cancel()
+                self.shuffleEnrichTask = nil
+                if let resolvedIdx = self.queue.firstIndex(where: { $0.id == track.id }) {
+                    self.currentIndex = resolvedIdx
+                }
+            }
+            return
+        }
+
+        let resolvedSource = source ?? .home
+        transitionToTrack(
+            track,
+            forceRefresh: false,
+            startPaused: startPaused,
+            fadeOutCurrent: !startPaused,
+            targetIndex: nil
+        ) {
+            self.invalidatePrewarmedNext()
+            self.shuffleEnrichTask?.cancel()
+            self.shuffleEnrichTask = nil
+            self.manuallyEnqueuedTrackIDs.removeAll()
+            self.queueSource = resolvedSource
+            self.isPlaylistContext = false
+            self.smartInjectedTrackIDs = []
+            self.originalPlaylistOrder = [track]
+            self.queue = [track]
+            self.currentIndex = 0
+        }
     }
 
     /// Jumps directly to an existing item in `queue` (used by QueueSheetView) without resetting playlist or Smart Shuffle state!
     func playQueueItem(at index: Int) {
         guard queue.indices.contains(index) else { return }
-        invalidatePrewarmedNext()
-        currentIndex = index
-        startLoadingTrack(queue[index], forceRefresh: false)
+        let targetTrack = queue[index]
+        transitionToTrack(targetTrack, forceRefresh: false, fadeOutCurrent: true, targetIndex: index) {
+            self.invalidatePrewarmedNext()
+            if self.queue.indices.contains(index), self.queue[index].id == targetTrack.id {
+                self.currentIndex = index
+            } else if let idx = self.queue.firstIndex(where: { $0.id == targetTrack.id }) {
+                self.currentIndex = idx
+            }
+        }
     }
 
     func retryCurrentTrack() {
@@ -482,37 +625,249 @@ final class AudioPlayerEngine {
         startLoadingTrack(track, forceRefresh: true)
     }
 
-    /// Spotify-level Smart Shuffle: prioritizes YT Music history & popular vibe-coherent tracks!
+    /// Mood/Theme-Aware Smart Shuffle: picks a fresh random seed and preserves full original order!
     func playShuffled(tracks: [Track], fromPlaylist: Bool = true, smart: Bool = true) {
-        guard !tracks.isEmpty else { return }
-        shuffleMode = smart ? .smart : .standard
-        queueSource = fromPlaylist ? .playlist : .home
-        isPlaylistContext = fromPlaylist
-        originalPlaylistOrder = fromPlaylist ? tracks : []
-        smartInjectedTrackIDs = []
-        invalidatePrewarmedNext()
+        let cleanTracks = deduplicatedTracks(tracks)
+        guard !cleanTracks.isEmpty else { return }
 
+        let targetMode: ShuffleMode = smart ? .smart : .standard
+        // Pick a fresh non-recent random seed instead of deterministically always picking index 0
+        let recentSet = Set(playedSessionHistory)
+        let freshPool = cleanTracks.filter { !recentSet.contains($0.id) }
+        let seed = (freshPool.isEmpty ? cleanTracks : freshPool).randomElement() ?? cleanTracks[0]
+
+        let nextQueue: [Track]
         if smart {
-            let historyPool = combinedYTMusicHistory
-            let historyIDs = Set(historyPool.map(\.id))
-            let preferredSeed = tracks.first(where: { track in
-                historyIDs.contains(track.id) || likedTrackIDs.contains(track.id)
-            }) ?? tracks[0]
-
-            queue = SmartQueueCurator.smartShuffleQueue(
-                tracks: tracks,
-                currentTrack: preferredSeed,
-                ytMusicHistory: historyPool,
+            nextQueue = SmartQueueCurator.smartShuffleQueue(
+                tracks: cleanTracks,
+                currentTrack: seed,
+                ytMusicHistory: combinedYTMusicHistory,
                 likedTrackIDs: likedTrackIDs,
-                recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                recentlyPlayedSessionIDs: recentSet,
+                localPlayCounts: localPlayCountMap
             )
         } else {
-            queue = tracks.shuffled()
+            let tail = cleanTracks.filter { $0.id != seed.id }.shuffled()
+            nextQueue = [seed] + tail
         }
 
-        currentIndex = 0
-        showShuffleToast(shuffleMode.toastSubtitle)
-        startLoadingTrack(queue[0], forceRefresh: false)
+        showShuffleToast(targetMode.toastSubtitle)
+        transitionToTrack(nextQueue[0], forceRefresh: false, fadeOutCurrent: true, targetIndex: nil) {
+            self.shuffleEnrichTask?.cancel()
+            self.shuffleEnrichTask = nil
+            self.manuallyEnqueuedTrackIDs.removeAll()
+            self.shuffleMode = targetMode
+            self.queueSource = fromPlaylist ? .playlist : .library
+            self.isPlaylistContext = fromPlaylist
+            self.originalPlaylistOrder = cleanTracks
+            self.smartInjectedTrackIDs = []
+            self.invalidatePrewarmedNext()
+            self.queue = nextQueue
+            self.currentIndex = 0
+        }
+    }
+
+    // MARK: - Spotify-Style Smooth Pause / Resume & Track Transition Fades
+
+    private func cancelVolumeFade(restoreVolume: Bool = false) {
+        volumeFadeToken &+= 1
+        volumeFadeTask?.cancel()
+        volumeFadeTask = nil
+        isVolumeFading = false
+        if restoreVolume {
+            player.volume = 1.0
+        }
+    }
+
+    private func performVolumeFadeIn(durationMs: Int = 180, steps: Int = 9) {
+        guard !isUsingWebKitFallback else { return }
+        volumeFadeToken &+= 1
+        volumeFadeTask?.cancel()
+        let token = volumeFadeToken
+        isVolumeFading = true
+        player.volume = 0.0
+        let stepNs = UInt64(max(10, durationMs / max(1, steps))) * 1_000_000
+
+        volumeFadeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard !Task.isCancelled, self.volumeFadeToken == token else { return }
+                let t = Double(step) / Double(steps)
+                let eased = 1.0 - (1.0 - t) * (1.0 - t)
+                self.player.volume = Float(eased)
+            }
+            guard !Task.isCancelled, self.volumeFadeToken == token else { return }
+            self.player.volume = 1.0
+            self.isVolumeFading = false
+        }
+    }
+
+    func smoothPause() {
+        guard currentTrack != nil else { return }
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = nil
+        userRequestedPause = true
+        wasPlayingBeforeInterruption = false
+        syncRateMultiplier = 1.0
+        lastPlaybackTickDate = nil
+        stallRecoveryTask?.cancel()
+        flushTrackedListeningSeconds(resetForNewPlay: false)
+        isPlaying = false
+        updateNowPlayingPlaybackInfo()
+
+        if isUsingWebKitFallback {
+            webKitFallback.pause()
+            AudioEQTapProcessor.shared.resetEnergyMeter()
+            audioEnergyLevel = 0.0
+            bassEnergyLevel = 0.0
+            return
+        }
+
+        volumeFadeToken &+= 1
+        volumeFadeTask?.cancel()
+        let token = volumeFadeToken
+        let startVol = player.volume
+        if startVol <= 0.02 || player.timeControlStatus == .paused {
+            player.pause()
+            player.volume = 1.0
+            isVolumeFading = false
+            AudioEQTapProcessor.shared.resetEnergyMeter()
+            audioEnergyLevel = 0.0
+            bassEnergyLevel = 0.0
+            return
+        }
+
+        isVolumeFading = true
+        let steps = 11
+        let stepNs: UInt64 = 20_000_000 // 11 * 20ms = 220ms eased quadratic ramp out
+
+        volumeFadeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for step in 1...steps {
+                guard !Task.isCancelled, self.volumeFadeToken == token, self.userRequestedPause else { return }
+                let t = Double(step) / Double(steps)
+                let eased = (1.0 - t) * (1.0 - t)
+                self.player.volume = Float(Double(startVol) * eased)
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard !Task.isCancelled, self.volumeFadeToken == token, self.userRequestedPause else { return }
+            }
+            guard !Task.isCancelled, self.volumeFadeToken == token, self.userRequestedPause else { return }
+            self.player.pause()
+            self.player.volume = 1.0
+            self.isVolumeFading = false
+            AudioEQTapProcessor.shared.resetEnergyMeter()
+            self.audioEnergyLevel = 0.0
+            self.bassEnergyLevel = 0.0
+            self.updateNowPlayingPlaybackInfo()
+        }
+    }
+
+    func smoothResume() {
+        guard let track = currentTrack else { return }
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = nil
+        userRequestedPause = false
+        pendingStartPaused = false
+        wasPlayingBeforeInterruption = false
+
+        if isUsingWebKitFallback {
+            configureAudioSession()
+            webKitFallback.resume()
+            isPlaying = true
+            updateNowPlayingPlaybackInfo()
+            return
+        }
+
+        // Auto-recover expired or failed streams cleanly at the paused position instead of failing silently
+        if !isPlayingOffline && (activeCandidate?.isExpired == true || player.currentItem?.status == .failed || player.currentItem == nil) {
+            let resumePos = currentTime
+            startLoadingTrack(
+                track,
+                forceRefresh: true,
+                startPaused: false,
+                initialSeekSeconds: resumePos > 0.5 ? resumePos : nil,
+                fadeInOnReady: true
+            )
+            return
+        }
+
+        configureAudioSession()
+        cancelVolumeFade(restoreVolume: false)
+        isVolumeFading = true
+        player.volume = 0.0
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.currentItem?.audioTimePitchAlgorithm = pitchShiftWithSpeed ? .varispeed : .spectral
+        player.rate = effectivePlaybackRate
+        isPlaying = true
+        updateNowPlayingPlaybackInfo()
+        performVolumeFadeIn(durationMs: 180, steps: 9)
+    }
+
+    private func transitionToTrack(
+        _ track: Track,
+        forceRefresh: Bool = false,
+        startPaused: Bool = false,
+        initialSeekSeconds: Double? = nil,
+        fadeOutCurrent: Bool = true,
+        targetIndex: Int? = nil,
+        onCommitState: (() -> Void)? = nil
+    ) {
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = targetIndex
+
+        let shouldFadeOut = fadeOutCurrent
+            && !startPaused
+            && isPlaying
+            && !isUsingWebKitFallback
+            && player.currentItem != nil
+            && player.volume > 0.05
+
+        guard shouldFadeOut else {
+            pendingSwapIndex = nil
+            onCommitState?()
+            startLoadingTrack(
+                track,
+                forceRefresh: forceRefresh,
+                startPaused: startPaused,
+                initialSeekSeconds: initialSeekSeconds,
+                fadeInOnReady: fadeOutCurrent && !startPaused
+            )
+            return
+        }
+
+        volumeFadeToken &+= 1
+        volumeFadeTask?.cancel()
+        let token = volumeFadeToken
+        isVolumeFading = true
+        let startVol = player.volume
+        let steps = 6
+        let stepNs: UInt64 = 20_000_000 // 6 * 20ms = 120ms silky fade-out before swap
+
+        trackSwapTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for step in 1...steps {
+                let t = Double(step) / Double(steps)
+                let eased = (1.0 - t) * (1.0 - t)
+                self.player.volume = Float(Double(startVol) * eased)
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard !Task.isCancelled, self.volumeFadeToken == token else { return }
+            }
+            guard !Task.isCancelled, self.volumeFadeToken == token else { return }
+            self.trackSwapTask = nil
+            self.pendingSwapIndex = nil
+            onCommitState?()
+            self.startLoadingTrack(
+                track,
+                forceRefresh: forceRefresh,
+                startPaused: startPaused,
+                initialSeekSeconds: initialSeekSeconds,
+                fadeInOnReady: true
+            )
+        }
     }
 
     func togglePlayPause() {
@@ -522,40 +877,11 @@ final class AudioPlayerEngine {
             return
         }
 
-        if isUsingWebKitFallback {
-            if isPlaying {
-                userRequestedPause = true
-                syncRateMultiplier = 1.0
-                lastPlaybackTickDate = nil
-                flushTrackedListeningSeconds(resetForNewPlay: false)
-                webKitFallback.pause()
-                isPlaying = false
-            } else {
-                userRequestedPause = false
-                configureAudioSession()
-                webKitFallback.resume()
-                isPlaying = true
-            }
-            updateNowPlayingPlaybackInfo()
-            return
-        }
-
         if isPlaying {
-            userRequestedPause = true
-            syncRateMultiplier = 1.0
-            lastPlaybackTickDate = nil
-            flushTrackedListeningSeconds(resetForNewPlay: false)
-            player.pause()
-            isPlaying = false
+            smoothPause()
         } else {
-            userRequestedPause = false
-            pendingStartPaused = false
-            configureAudioSession()
-            applyRateAndPitch()
-            player.playImmediately(atRate: effectivePlaybackRate)
-            isPlaying = true
+            smoothResume()
         }
-        updateNowPlayingPlaybackInfo()
     }
 
     /// Deterministically sets playing or paused state (used by Listen Together sync without accidental inversion).
@@ -587,6 +913,8 @@ final class AudioPlayerEngine {
         let clamped = max(0, min(seconds, safeCeiling))
         if forceResume {
             userRequestedPause = false
+            shouldFadeInCurrentItem = false
+            cancelVolumeFade(restoreVolume: true)
         }
         let shouldResume = forceResume || (!userRequestedPause && (isPlaying || player.timeControlStatus != .paused))
         currentTime = clamped
@@ -658,6 +986,7 @@ final class AudioPlayerEngine {
                     return
                 }
                 if shouldResume && !self.userRequestedPause {
+                    self.shouldFadeInCurrentItem = false
                     self.configureAudioSession()
                     self.player.automaticallyWaitsToMinimizeStalling = true
                     self.player.currentItem?.audioTimePitchAlgorithm = self.pitchShiftWithSpeed ? .varispeed : .spectral
@@ -666,6 +995,13 @@ final class AudioPlayerEngine {
                     // and resumes playback smoothly without ever stalling!
                     self.player.rate = self.effectivePlaybackRate
                     self.isPlaying = true
+                    if self.isVolumeFading || self.player.volume < 0.99 {
+                        if self.player.volume < 0.25 {
+                            self.performVolumeFadeIn(durationMs: 120, steps: 6)
+                        } else {
+                            self.cancelVolumeFade(restoreVolume: true)
+                        }
+                    }
                     self.isBuffering = (self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
 
                     // Safety kick: if CoreMedia settled in paused state right after a segment seek, nudge rate cleanly
@@ -691,26 +1027,64 @@ final class AudioPlayerEngine {
     }
 
     func skipNext() {
-        guard !queue.isEmpty else { return }
+        advanceToNextTrack(isAutoEnd: false)
+    }
 
-        if currentIndex + 1 < queue.count {
-            currentIndex += 1
-            startLoadingTrack(queue[currentIndex], forceRefresh: false)
+    private func advanceToNextTrack(isAutoEnd: Bool) {
+        guard !queue.isEmpty else { return }
+        let rawBase = pendingSwapIndex ?? currentIndex
+        let baseIndex = min(max(0, rawBase), queue.count - 1)
+
+        if baseIndex + 1 < queue.count {
+            let nextIndex = baseIndex + 1
+            let nextTrack = queue[nextIndex]
+            if isAutoEnd {
+                currentIndex = nextIndex
+                startLoadingTrack(nextTrack, forceRefresh: false, fadeInOnReady: false)
+            } else {
+                transitionToTrack(nextTrack, forceRefresh: false, fadeOutCurrent: true, targetIndex: nextIndex) {
+                    if self.queue.indices.contains(nextIndex), self.queue[nextIndex].id == nextTrack.id {
+                        self.currentIndex = nextIndex
+                    } else if let idx = self.queue.firstIndex(where: { $0.id == nextTrack.id }) {
+                        self.currentIndex = idx
+                    }
+                }
+            }
         } else if repeatMode == .all {
-            if isShuffleEnabled, let seed = currentTrack {
+            let nextQueue: [Track]
+            let nextIndex: Int
+            if shuffleMode == .smart, let seed = currentTrack {
                 let reshuffled = SmartQueueCurator.smartShuffleQueue(
                     tracks: queue,
                     currentTrack: seed,
                     ytMusicHistory: combinedYTMusicHistory,
                     likedTrackIDs: likedTrackIDs,
-                    recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                    recentlyPlayedSessionIDs: Set(playedSessionHistory),
+                    localPlayCounts: localPlayCountMap
                 )
-                queue = reshuffled
-                currentIndex = min(1, queue.count - 1)
+                nextQueue = reshuffled
+                nextIndex = reshuffled.count > 1 ? 1 : 0
+            } else if shuffleMode == .standard, let seed = currentTrack {
+                // True uniform Fisher-Yates wrap-around without repeating seed immediately
+                let others = queue.filter { $0.id != seed.id }.shuffled()
+                nextQueue = others.isEmpty ? [seed] : (others + [seed])
+                nextIndex = 0
             } else {
-                currentIndex = 0
+                nextQueue = queue
+                nextIndex = 0
             }
-            startLoadingTrack(queue[currentIndex], forceRefresh: false)
+            guard nextQueue.indices.contains(nextIndex) else { return }
+            let nextTrack = nextQueue[nextIndex]
+            if isAutoEnd {
+                queue = nextQueue
+                currentIndex = nextIndex
+                startLoadingTrack(nextTrack, forceRefresh: false, fadeInOnReady: false)
+            } else {
+                transitionToTrack(nextTrack, forceRefresh: false, fadeOutCurrent: true, targetIndex: nil) {
+                    self.queue = nextQueue
+                    self.currentIndex = nextIndex
+                }
+            }
         } else if autoplayEnabled, let lastTrack = currentTrack {
             Task {
                 await loadAutoplayRadio(from: lastTrack)
@@ -725,23 +1099,40 @@ final class AudioPlayerEngine {
     }
 
     func skipPrevious() {
-        if currentTime > 3.5 {
+        if currentTime > 3.5 && pendingSwapIndex == nil {
             seek(to: 0)
             return
         }
         guard !queue.isEmpty else { return }
-        if currentIndex > 0 {
-            currentIndex -= 1
-            startLoadingTrack(queue[currentIndex], forceRefresh: false)
+        let rawBase = pendingSwapIndex ?? currentIndex
+        let baseIndex = min(max(0, rawBase), queue.count - 1)
+        if baseIndex > 0 {
+            let prevIndex = baseIndex - 1
+            guard queue.indices.contains(prevIndex) else { return }
+            let prevTrack = queue[prevIndex]
+            transitionToTrack(prevTrack, forceRefresh: false, fadeOutCurrent: true, targetIndex: prevIndex) {
+                if self.queue.indices.contains(prevIndex), self.queue[prevIndex].id == prevTrack.id {
+                    self.currentIndex = prevIndex
+                } else if let idx = self.queue.firstIndex(where: { $0.id == prevTrack.id }) {
+                    self.currentIndex = idx
+                }
+            }
         } else if repeatMode == .all {
-            currentIndex = queue.count - 1
-            startLoadingTrack(queue[currentIndex], forceRefresh: false)
+            let prevIndex = queue.count - 1
+            let prevTrack = queue[prevIndex]
+            transitionToTrack(prevTrack, forceRefresh: false, fadeOutCurrent: true, targetIndex: prevIndex) {
+                if self.queue.indices.contains(prevIndex), self.queue[prevIndex].id == prevTrack.id {
+                    self.currentIndex = prevIndex
+                } else if let idx = self.queue.firstIndex(where: { $0.id == prevTrack.id }) {
+                    self.currentIndex = idx
+                }
+            }
         } else {
             seek(to: 0)
         }
     }
 
-    /// Cycles Spotify-style 3-State Shuffle: Off -> Standard Shuffle -> Smart Shuffle ✨ (Vibe + YT Music History)
+    /// Cycles Spotify-style 3-State Shuffle: Off -> Standard Shuffle -> Smart Shuffle ✨ (Theme-Aware + YT Music History)
     func toggleShuffle() {
         cycleShuffleMode()
     }
@@ -751,27 +1142,52 @@ final class AudioPlayerEngine {
     }
 
     func setShuffleMode(_ newMode: ShuffleMode) {
+        shuffleEnrichTask?.cancel()
+        shuffleEnrichTask = nil
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = nil
         shuffleMode = newMode
         showShuffleToast(newMode.toastSubtitle)
         guard let current = currentTrack else { return }
+
+        // Preserve manually enqueued ("Putar Berikutnya") items across shuffle toggles
+        let upcomingSlice = currentIndex + 1 < queue.count ? Array(queue[(currentIndex + 1)...]) : []
+        let manualUpNext = upcomingSlice.filter { manuallyEnqueuedTrackIDs.contains($0.id) && $0.id != current.id }
+        let manualIDs = Set(manualUpNext.map(\.id))
 
         switch newMode {
         case .off:
             let previouslyInjected = smartInjectedTrackIDs
             smartInjectedTrackIDs = []
-            if isPlaylistContext && !originalPlaylistOrder.isEmpty {
+
+            if !originalPlaylistOrder.isEmpty && queueSource != .search {
                 if let idx = originalPlaylistOrder.firstIndex(where: { $0.id == current.id }) {
-                    queue = originalPlaylistOrder
-                    currentIndex = idx
+                    let beforeAndCurrent = Array(originalPlaylistOrder[...idx])
+                    let afterOriginal = originalPlaylistOrder[(idx + 1)...].filter { !manualIDs.contains($0.id) }
+                    queue = deduplicatedTracks(beforeAndCurrent + manualUpNext + afterOriginal)
+                    currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
                 } else {
-                    // Current track was a Smart-injected song absent from the original playlist: keep it at index 0
-                    queue = [current] + originalPlaylistOrder
-                    currentIndex = 0
+                    // Current track was smart-injected and absent from originalPlaylistOrder:
+                    // anchor right after the last original track in Back history so queue[currentIndex].id == current.id ALWAYS!
+                    let prevOriginalIdx = queue.prefix(currentIndex)
+                        .reversed()
+                        .compactMap { played in originalPlaylistOrder.firstIndex(where: { $0.id == played.id }) }
+                        .first
+                    let insertAt = prevOriginalIdx.map { min($0 + 1, originalPlaylistOrder.count) } ?? 0
+                    var rebuilt = originalPlaylistOrder
+                    rebuilt.insert(current, at: insertAt)
+                    if !manualUpNext.isEmpty {
+                        let cleanTail = rebuilt[(insertAt + 1)...].filter { !manualIDs.contains($0.id) }
+                        rebuilt = Array(rebuilt[...insertAt]) + manualUpNext + cleanTail
+                    }
+                    queue = deduplicatedTracks(rebuilt)
+                    currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
                 }
             } else if !previouslyInjected.isEmpty {
-                let filtered = queue.filter { $0.id == current.id || !previouslyInjected.contains($0.id) }
+                let filtered = queue.filter { $0.id == current.id || manualIDs.contains($0.id) || !previouslyInjected.contains($0.id) }
                 if !filtered.isEmpty {
-                    queue = filtered
+                    queue = deduplicatedTracks(filtered)
                     currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
                 }
             }
@@ -780,66 +1196,63 @@ final class AudioPlayerEngine {
 
         case .standard:
             smartInjectedTrackIDs = []
+            // Preserve Back history (`queue[0...currentIndex]`) when toggling shuffle mid-session!
+            let historyPrefix = queue.indices.contains(currentIndex) ? Array(queue[...currentIndex]) : [current]
+            let prefixIDs = Set(historyPrefix.map(\.id))
+
             if queueSource == .search {
-                // Even in Standard Shuffle from Search, never play raw unrelated search results:
-                // rebuild queue from vibe-matched radio tracks so shuffle actually works!
-                queue = [current]
-                currentIndex = 0
+                queue = deduplicatedTracks(historyPrefix + manualUpNext)
+                currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? max(0, historyPrefix.count - 1)
                 invalidatePrewarmedNext()
-                Task { [weak self] in
-                    await self?.enrichSmartShuffleQueue(from: current, mode: .standard)
+                shuffleEnrichTask = Task { [weak self] in
+                    await self?.enrichSmartShuffleQueue(from: current, mode: .standard, replaceTail: false)
                 }
             } else {
-                let baseList = (isPlaylistContext && !originalPlaylistOrder.isEmpty) ? originalPlaylistOrder : queue
-                let tail = baseList.filter { $0.id != current.id }.shuffled()
-                queue = [current] + tail
-                currentIndex = 0
+                let baseList = !originalPlaylistOrder.isEmpty ? originalPlaylistOrder : queue
+                let remaining = baseList.filter { !prefixIDs.contains($0.id) && !manualIDs.contains($0.id) }.shuffled()
+                queue = deduplicatedTracks(historyPrefix + manualUpNext + remaining)
+                currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? max(0, historyPrefix.count - 1)
                 invalidatePrewarmedNext()
                 schedulePrewarmNextTracks()
             }
 
         case .smart:
             let historyPool = combinedYTMusicHistory
-            if isPlaylistContext {
+            // Preserve Back history (`queue[0...currentIndex]`) when toggling Smart Shuffle mid-session!
+            let historyPrefix = queue.indices.contains(currentIndex) ? Array(queue[...currentIndex]) : [current]
+            let prefixIDs = Set(historyPrefix.map(\.id))
+
+            if queueSource == .search {
+                queue = deduplicatedTracks(historyPrefix + manualUpNext)
+                currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? max(0, historyPrefix.count - 1)
+                invalidatePrewarmedNext()
+                shuffleEnrichTask = Task { [weak self] in
+                    await self?.enrichSmartShuffleQueue(from: current, mode: .smart, replaceTail: true)
+                }
+            } else {
                 let baseList = !originalPlaylistOrder.isEmpty ? originalPlaylistOrder : queue
-                if baseList.count > 1 {
+                let remaining = baseList.filter {
+                    !prefixIDs.contains($0.id)
+                        && !manualIDs.contains($0.id)
+                        && !smartInjectedTrackIDs.contains($0.id)
+                }
+                if !remaining.isEmpty {
                     let smartOrdered = SmartQueueCurator.smartShuffleQueue(
-                        tracks: baseList,
+                        tracks: [current] + remaining,
                         currentTrack: current,
                         ytMusicHistory: historyPool,
                         likedTrackIDs: likedTrackIDs,
-                        recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                        recentlyPlayedSessionIDs: Set(playedSessionHistory),
+                        localPlayCounts: localPlayCountMap
                     )
-                    queue = smartOrdered
-                    currentIndex = 0
-                    invalidatePrewarmedNext()
-                    schedulePrewarmNextTracks()
-                }
-                // Spotify-style Smart Shuffle: weave vibe-matched ✨ Smart tracks between playlist tracks!
-                Task { [weak self] in
-                    await self?.enrichSmartShuffleQueue(from: current, mode: .smart)
-                }
-            } else {
-                // Search / Home / Library Smart Shuffle: prioritize YT Music history & vibe-matched popular hits!
-                if queueSource == .search {
-                    queue = [current]
-                    currentIndex = 0
-                } else {
-                    let basePool = deduplicatedTracks(queue + historyPool)
-                    if basePool.count > 1 {
-                        queue = SmartQueueCurator.smartShuffleQueue(
-                            tracks: basePool,
-                            currentTrack: current,
-                            ytMusicHistory: historyPool,
-                            likedTrackIDs: likedTrackIDs,
-                            recentlyPlayedSessionIDs: Set(playedSessionHistory)
-                        )
-                        currentIndex = 0
-                    }
+                    let smartTail = Array(smartOrdered.dropFirst())
+                    queue = deduplicatedTracks(historyPrefix + manualUpNext + smartTail)
+                    currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? max(0, historyPrefix.count - 1)
                 }
                 invalidatePrewarmedNext()
-                Task { [weak self] in
-                    await self?.enrichSmartShuffleQueue(from: current, mode: .smart)
+                schedulePrewarmNextTracks()
+                shuffleEnrichTask = Task { [weak self] in
+                    await self?.enrichSmartShuffleQueue(from: current, mode: .smart, replaceTail: true)
                 }
             }
         }
@@ -860,23 +1273,23 @@ final class AudioPlayerEngine {
         return list.filter { seen.insert($0.id).inserted }
     }
 
-    /// Rebuilds or appends upcoming tracks (`currentIndex + 1 ...`) by combining the user's YouTube Music
-    /// watch/listen history (Priority #1) with signed-in `RDAMVM` vibe-matched popular hits (Priority #2)!
+    /// Rebuilds or appends upcoming tracks (`currentIndex + 1 ...`) using true mood/theme-aware curation
+    /// while strictly preserving any manually enqueued (`enqueueNext`) tracks at the front of the upcoming tail!
     private func enrichSmartShuffleQueue(from track: Track, mode: ShuffleMode? = nil, replaceTail: Bool = true) async {
         let generation = activeLoadGeneration
         let activeMode = mode ?? shuffleMode
         if ytMusicHistory.isEmpty && authManager?.isSignedIn == true {
             await syncYTMusicAccountData()
         }
-        guard activeLoadGeneration == generation, currentTrack?.id == track.id, shuffleMode == activeMode else { return }
+        guard !Task.isCancelled, activeLoadGeneration == generation, currentTrack?.id == track.id, shuffleMode == activeMode else { return }
 
         let nextInfo = try? await YTMusicClient.shared.fetchNextInfo(
             videoId: track.id,
             playlistId: nil,
-            preferPopularFamiliarMix: true,
+            preferPopularFamiliarMix: false,
             session: authManager?.session
         )
-        guard activeLoadGeneration == generation, currentTrack?.id == track.id, shuffleMode == activeMode else { return }
+        guard !Task.isCancelled, activeLoadGeneration == generation, currentTrack?.id == track.id, shuffleMode == activeMode else { return }
 
         let rawRadio = nextInfo?.upNext ?? []
         let curated = SmartQueueCurator.curateNextTracks(
@@ -886,7 +1299,8 @@ final class AudioPlayerEngine {
                 ytMusicHistory: combinedYTMusicHistory,
                 likedTrackIDs: likedTrackIDs,
                 localRecent: recentlyPlayed,
-                recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                recentlyPlayedSessionIDs: Set(playedSessionHistory),
+                localPlayCounts: localPlayCountMap
             ),
             limit: 25
         )
@@ -895,28 +1309,33 @@ final class AudioPlayerEngine {
             return
         }
 
+        let prefix = queue.indices.contains(currentIndex) ? Array(queue.prefix(currentIndex + 1)) : [track]
+        let upcoming = currentIndex + 1 < queue.count ? Array(queue.dropFirst(currentIndex + 1)) : []
+        let manualUpNext = upcoming.filter { manuallyEnqueuedTrackIDs.contains($0.id) }
+        let protectedIDs = Set(prefix.map(\.id)).union(manualUpNext.map(\.id))
+
         if isPlaylistContext && activeMode == .smart {
-            // Interleave ✨ Smart tracks into the shuffled playlist tail (Spotify Smart Shuffle behavior!)
-            let prefix = Array(queue.prefix(currentIndex + 1))
-            let existingPlaylistTail = queue.dropFirst(currentIndex + 1).filter { !smartInjectedTrackIDs.contains($0.id) }
-            let prefixIDs = Set(prefix.map(\.id))
-            let cleanRecs = curated.filter { !prefixIDs.contains($0.id) }
+            // Interleave ✨ Smart tracks into the shuffled playlist tail while keeping manual Up Next items untouched upfront!
+            let existingPlaylistTail = upcoming.filter {
+                !smartInjectedTrackIDs.contains($0.id) && !manuallyEnqueuedTrackIDs.contains($0.id)
+            }
+            let cleanRecs = curated.filter { !protectedIDs.contains($0.id) }
             let interleaved = SmartQueueCurator.interleaveSmartRecommendations(
-                playlistTail: Array(existingPlaylistTail),
+                playlistTail: existingPlaylistTail,
                 recommendations: cleanRecs,
                 every: 2
             )
-            queue = prefix + interleaved.tracks
+            queue = deduplicatedTracks(prefix + manualUpNext + interleaved.tracks)
+            currentIndex = queue.firstIndex(where: { $0.id == track.id }) ?? max(0, prefix.count - 1)
             smartInjectedTrackIDs = interleaved.injectedIDs
         } else if replaceTail {
-            let prefix = Array(queue.prefix(currentIndex + 1))
-            let prefixIDs = Set(prefix.map(\.id))
-            let freshTail = curated.filter { !prefixIDs.contains($0.id) }
+            let freshTail = curated.filter { !protectedIDs.contains($0.id) }
             guard !freshTail.isEmpty else {
                 schedulePrewarmNextTracks()
                 return
             }
-            queue = prefix + freshTail
+            queue = deduplicatedTracks(prefix + manualUpNext + freshTail)
+            currentIndex = queue.firstIndex(where: { $0.id == track.id }) ?? max(0, prefix.count - 1)
             smartInjectedTrackIDs = (activeMode == .smart) ? Set(freshTail.map(\.id)) : []
         } else {
             // Append seamlessly without ever wiping manually enqueued/reordered upcoming tracks!
@@ -945,8 +1364,16 @@ final class AudioPlayerEngine {
             play(track: track, inQueue: [track])
             return
         }
+        guard track.id != currentTrack?.id else { return }
+        if let existingIdx = queue.firstIndex(where: { $0.id == track.id }) {
+            queue.remove(at: existingIdx)
+            if existingIdx < currentIndex {
+                currentIndex = max(0, currentIndex - 1)
+            }
+        }
         let insertIdx = min(currentIndex + 1, queue.count)
         queue.insert(track, at: insertIdx)
+        manuallyEnqueuedTrackIDs.insert(track.id)
         invalidatePrewarmedNext()
         schedulePrewarmNextTracks()
     }
@@ -954,12 +1381,17 @@ final class AudioPlayerEngine {
     func appendToQueue(_ track: Track) {
         if queue.isEmpty {
             play(track: track, inQueue: [track])
-        } else {
-            queue.append(track)
-            if currentIndex + 1 == queue.count - 1 {
-                schedulePrewarmNextTracks()
+            return
+        }
+        guard track.id != currentTrack?.id else { return }
+        if let existingIdx = queue.firstIndex(where: { $0.id == track.id }) {
+            queue.remove(at: existingIdx)
+            if existingIdx < currentIndex {
+                currentIndex = max(0, currentIndex - 1)
             }
         }
+        queue.append(track)
+        schedulePrewarmNextTracks()
     }
 
     func moveQueueItems(from source: IndexSet, to destination: Int) {
@@ -974,15 +1406,43 @@ final class AudioPlayerEngine {
     }
 
     func removeQueueItem(at offsets: IndexSet) {
+        shuffleEnrichTask?.cancel()
+        shuffleEnrichTask = nil
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = nil
+
+        let removedBeforeCurrent = offsets.filter { $0 < currentIndex }.count
         var tagged = queue.enumerated().map { (isCurrent: $0.offset == currentIndex, track: $0.element) }
+        let removedIDs = offsets.compactMap { tagged.indices.contains($0) ? tagged[$0].track.id : nil }
+        for id in removedIDs {
+            manuallyEnqueuedTrackIDs.remove(id)
+            smartInjectedTrackIDs.remove(id)
+        }
         tagged.remove(atOffsets: offsets)
         queue = tagged.map(\.track)
         if queue.isEmpty {
+            cancelVolumeFade(restoreVolume: true)
+            loadTask?.cancel()
+            startupWatchdogTask?.cancel()
+            stallRecoveryTask?.cancel()
+            lyricsTask?.cancel()
             flushTrackedListeningSeconds(resetForNewPlay: true)
             pauseActiveBackend()
+            webKitFallback.stop()
+            isUsingWebKitFallback = false
+            player.replaceCurrentItem(with: nil)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             isPlaying = false
+            isBuffering = false
             currentTrack = nil
+            currentTime = 0
+            duration = 0
+            currentLyrics = nil
             currentIndex = 0
+            originalPlaylistOrder = []
+            manuallyEnqueuedTrackIDs.removeAll()
+            smartInjectedTrackIDs.removeAll()
             invalidatePrewarmedNext()
             return
         }
@@ -991,9 +1451,9 @@ final class AudioPlayerEngine {
             invalidatePrewarmedNext()
             schedulePrewarmNextTracks()
         } else {
-            currentIndex = min(currentIndex, queue.count - 1)
+            currentIndex = min(max(0, currentIndex - removedBeforeCurrent), queue.count - 1)
             invalidatePrewarmedNext()
-            startLoadingTrack(queue[currentIndex], forceRefresh: false)
+            startLoadingTrack(queue[currentIndex], forceRefresh: false, startPaused: userRequestedPause)
         }
     }
 
@@ -1049,12 +1509,8 @@ final class AudioPlayerEngine {
                 self.sleepTimerRemainingSeconds = remaining - 1
             }
             if !Task.isCancelled {
-                self?.lastPlaybackTickDate = nil
-                self?.flushTrackedListeningSeconds(resetForNewPlay: false)
-                self?.pauseActiveBackend()
-                self?.isPlaying = false
                 self?.sleepTimerRemainingSeconds = nil
-                self?.updateNowPlayingPlaybackInfo()
+                self?.smoothPause()
             }
         }
     }
@@ -1187,8 +1643,7 @@ final class AudioPlayerEngine {
         let asset = AVURLAsset(
             url: directPrimary.url,
             options: [
-                AVURLAssetHTTPUserAgentKey: directPrimary.userAgent,
-                AVURLAssetPreferPreciseDurationAndTimingKey: true
+                AVURLAssetHTTPUserAgentKey: directPrimary.userAgent
             ]
         )
         let audioMix: AVAudioMix?
@@ -1216,6 +1671,10 @@ final class AudioPlayerEngine {
 
         activeItemGeneration += 1
         let itemGen = activeItemGeneration
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = nil
+        cancelVolumeFade(restoreVolume: true)
         seekRecoveryTask?.cancel()
         lastPlaybackTickDate = nil
         isBuffering = true
@@ -1243,24 +1702,41 @@ final class AudioPlayerEngine {
         )
     }
 
-    private func startLoadingTrack(_ track: Track, forceRefresh: Bool, startPaused: Bool = false) {
+    private func startLoadingTrack(
+        _ track: Track,
+        forceRefresh: Bool,
+        startPaused: Bool = false,
+        initialSeekSeconds: Double? = nil,
+        fadeInOnReady: Bool = false,
+        recordHistory: Bool = true
+    ) {
         flushTrackedListeningSeconds(resetForNewPlay: false)
+        cancelVolumeFade(restoreVolume: !fadeInOnReady)
+        trackSwapTask?.cancel()
+        trackSwapTask = nil
+        pendingSwapIndex = nil
 
         activeLoadGeneration += 1
         activeItemGeneration += 1
         let generation = activeLoadGeneration
         let itemGeneration = activeItemGeneration
         userRequestedPause = startPaused
+        wasPlayingBeforeInterruption = false
         syncRateMultiplier = 1.0
         isSeeking = false
-        pendingInitialSeekSeconds = nil
-        awaitingInitialSeekCompletion = false
+        pendingInitialSeekSeconds = (initialSeekSeconds ?? 0) > 0.2 ? initialSeekSeconds : nil
+        awaitingInitialSeekCompletion = (pendingInitialSeekSeconds != nil)
         pendingStartPaused = startPaused
+        shouldFadeInCurrentItem = fadeInOnReady && !startPaused
         directMP4FailedForCurrentTrack = false
         activeSeekID += 1
         seekRecoveryTask?.cancel()
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
         dspSwitchDebounceTask?.cancel()
         dspSwitchDebounceTask = nil
+        shuffleEnrichTask?.cancel()
+        shuffleEnrichTask = nil
 
         loadTask?.cancel()
         startupWatchdogTask?.cancel()
@@ -1273,6 +1749,7 @@ final class AudioPlayerEngine {
         isUsingWebKitFallback = false
         activeCandidates = []
         activeCandidateIndex = 0
+        manuallyEnqueuedTrackIDs.remove(track.id)
 
         currentTrack = track
         playbackError = nil
@@ -1280,15 +1757,20 @@ final class AudioPlayerEngine {
         sponsorSegments = []
         lastSkippedSegmentEnd = -1
         hasTriggeredCrossfadeEnd = false
-        currentTime = 0
+        currentTime = initialSeekSeconds ?? 0
         knownTrackDuration = track.durationSeconds > 5 ? track.durationSeconds : nil
         duration = max(track.durationSeconds, 0)
-        player.volume = 1.0
+        player.volume = shouldFadeInCurrentItem ? 0.0 : 1.0
+        isVolumeFading = shouldFadeInCurrentItem
         currentLyrics = nil
         artworkImageCache = nil
-        recordSessionPlay(track.id)
-        recordRecentlyPlayed(track)
-        beginTrackingPlayback(for: track)
+        lyricsFetchedDurationSeconds = track.durationSeconds
+        hasRetriedLyricsWithResolvedDuration = false
+        if recordHistory {
+            recordSessionPlay(track.id)
+            recordRecentlyPlayed(track)
+            beginTrackingPlayback(for: track)
+        }
         updateNowPlayingMetadata(track: track, artworkImage: nil)
 
         // Fetch lyrics concurrently
@@ -1300,6 +1782,9 @@ final class AudioPlayerEngine {
             if !Task.isCancelled, self.activeLoadGeneration == generation {
                 self.currentLyrics = fetched
                 self.isLoadingLyrics = false
+                if let known = self.knownTrackDuration, known > 15 {
+                    self.maybeRefetchLyricsWithResolvedDuration(known, expectedGeneration: generation)
+                }
             }
         }
 
@@ -1312,11 +1797,15 @@ final class AudioPlayerEngine {
             }
         }
 
-        // Fetch Lock Screen artwork concurrently
+        // Fetch Lock Screen artwork & extract Mini-Player ambient tint concurrently
         Task { [weak self] in
             guard let self, let artURL = track.highResArtworkURL else { return }
-            if let img = await ImageCacheStore.shared.image(for: artURL, maxPixelSize: 600),
-               self.activeLoadGeneration == generation {
+            async let imgTask = ImageCacheStore.shared.image(for: artURL, maxPixelSize: 600)
+            async let paletteTask = ArtworkColorExtractor.shared.palette(for: artURL)
+            let (img, palette) = await (imgTask, paletteTask)
+            guard self.activeLoadGeneration == generation else { return }
+            self.dominantArtworkColor = palette.primary
+            if let img {
                 self.artworkImageCache = img
                 self.updateNowPlayingMetadata(track: track, artworkImage: img)
             }
@@ -1325,6 +1814,7 @@ final class AudioPlayerEngine {
         // ZERO-GAP FAST PATH: If the next track was already pre-buffered in memory, play INSTANTLY (~0ms)!
         // Skip prewarmed HLS item if DSP was activated after prewarm so MTAudioProcessingTap attaches cleanly.
         if !forceRefresh,
+           initialSeekSeconds == nil,
            prewarmedTrackID == track.id,
            let warmItem = prewarmedItem,
            warmItem.status != .failed,
@@ -1343,6 +1833,7 @@ final class AudioPlayerEngine {
             if let dur = warmPlan.durationSeconds, dur > 5 {
                 knownTrackDuration = dur
                 duration = dur
+                maybeRefetchLyricsWithResolvedDuration(dur, expectedGeneration: generation)
             }
             applyBadge(for: primary)
             mountNativePlayerItem(
@@ -1351,6 +1842,7 @@ final class AudioPlayerEngine {
                 isHLS: primary.isHLS,
                 track: track,
                 itemGeneration: itemGeneration,
+                initialSeekSeconds: nil,
                 startPaused: startPaused
             )
             schedulePostLoadQueueAndPrewarm(from: track)
@@ -1377,6 +1869,7 @@ final class AudioPlayerEngine {
                     isHLS: false,
                     track: track,
                     itemGeneration: itemGeneration,
+                    initialSeekSeconds: initialSeekSeconds,
                     startPaused: startPaused
                 )
                 self.schedulePostLoadQueueAndPrewarm(from: track)
@@ -1397,6 +1890,7 @@ final class AudioPlayerEngine {
                 if let resolvedDuration = plan.durationSeconds, resolvedDuration > 5 {
                     self.knownTrackDuration = resolvedDuration
                     self.duration = resolvedDuration
+                    self.maybeRefetchLyricsWithResolvedDuration(resolvedDuration, expectedGeneration: generation)
                 }
 
                 // Re-apply latest DSP ordering in case DSP was toggled while resolvePlaybackPlan was in flight
@@ -1409,12 +1903,68 @@ final class AudioPlayerEngine {
                     at: 0,
                     track: track,
                     itemGeneration: itemGeneration,
+                    initialSeekSeconds: initialSeekSeconds,
                     startPaused: startPaused
                 )
                 self.schedulePostLoadQueueAndPrewarm(from: track)
             } catch {
                 guard !Task.isCancelled, self.activeLoadGeneration == generation, self.activeItemGeneration == itemGeneration else { return }
-                self.activateWebKitFallback(track: track, itemGeneration: itemGeneration)
+                self.activateWebKitFallback(
+                    track: track,
+                    itemGeneration: itemGeneration,
+                    initialSeekSeconds: initialSeekSeconds,
+                    startPaused: startPaused
+                )
+            }
+        }
+    }
+
+    /// Resolves the `durationSeconds == 0` lyrics race: once the stream or AVPlayerItem reports
+    /// true track duration > 15s, re-run lyrics matching cleanly if the initial fetch had unknown duration
+    /// and returned empty or unsynced lyrics.
+    private func maybeRefetchLyricsWithResolvedDuration(_ resolvedDuration: Double, expectedGeneration: Int) {
+        guard resolvedDuration > 15,
+              activeLoadGeneration == expectedGeneration,
+              lyricsFetchedDurationSeconds <= 15,
+              !hasRetriedLyricsWithResolvedDuration,
+              let track = currentTrack else {
+            return
+        }
+        // If initial lyrics fetch already returned verified synced lyrics, keep them!
+        if currentLyrics?.isSynced == true {
+            return
+        }
+        hasRetriedLyricsWithResolvedDuration = true
+        lyricsFetchedDurationSeconds = resolvedDuration
+        let enrichedTrack = Track(
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationSeconds: resolvedDuration,
+            thumbnailURL: track.thumbnailURL,
+            browseId: track.browseId,
+            playlistId: track.playlistId,
+            isExplicit: track.isExplicit,
+            playCountEstimate: track.playCountEstimate
+        )
+        lyricsTask?.cancel()
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            if self.currentLyrics == nil {
+                self.isLoadingLyrics = true
+            }
+            let session = self.authManager?.session
+            let refetched = await LyricsService.shared.fetchLyrics(
+                for: enrichedTrack,
+                session: session,
+                forceRefresh: true
+            )
+            if !Task.isCancelled, self.activeLoadGeneration == expectedGeneration {
+                if let refetched, (refetched.isSynced || self.currentLyrics == nil) {
+                    self.currentLyrics = refetched
+                }
+                self.isLoadingLyrics = false
             }
         }
     }
@@ -1422,21 +1972,24 @@ final class AudioPlayerEngine {
     private func schedulePostLoadQueueAndPrewarm(from track: Track) {
         if shuffleMode == .smart {
             if isPlaylistContext && smartInjectedTrackIDs.isEmpty {
-                Task { [weak self] in
+                shuffleEnrichTask?.cancel()
+                shuffleEnrichTask = Task { [weak self] in
                     await self?.enrichSmartShuffleQueue(from: track, mode: .smart, replaceTail: true)
                 }
                 return
             }
             if !isPlaylistContext && (queue.count - currentIndex <= 3 || (queueSource == .search && queue.count <= 1)) {
                 let shouldReplace = (queueSource == .search && queue.count <= 1)
-                Task { [weak self] in
+                shuffleEnrichTask?.cancel()
+                shuffleEnrichTask = Task { [weak self] in
                     await self?.enrichSmartShuffleQueue(from: track, mode: .smart, replaceTail: shouldReplace)
                 }
                 return
             }
         }
         if queueSource == .search && queue.count <= 2 {
-            Task { [weak self] in
+            shuffleEnrichTask?.cancel()
+            shuffleEnrichTask = Task { [weak self] in
                 if self?.shuffleMode != .off {
                     await self?.enrichSmartShuffleQueue(from: track, replaceTail: false)
                 } else {
@@ -1448,11 +2001,13 @@ final class AudioPlayerEngine {
         }
         if queue.count - currentIndex <= 2 && autoplayEnabled {
             if shuffleMode != .off && !isPlaylistContext {
-                Task { [weak self] in
+                shuffleEnrichTask?.cancel()
+                shuffleEnrichTask = Task { [weak self] in
                     await self?.enrichSmartShuffleQueue(from: track, replaceTail: false)
                 }
             } else {
-                Task { [weak self] in
+                shuffleEnrichTask?.cancel()
+                shuffleEnrichTask = Task { [weak self] in
                     await self?.prefetchSmartRadioQueue(from: track)
                     self?.schedulePrewarmNextTracks()
                 }
@@ -1473,19 +2028,36 @@ final class AudioPlayerEngine {
         return reported
     }
 
-    /// Immediately pre-resolves the next 2 tracks AND pre-buffers an AVPlayerItem for the immediate next track
-    /// so song transitions feel instant with zero loading gap!
+    /// Immediately pre-resolves the next 2 tracks (including wrap-around `queue[0]` when `repeatMode == .all`)
+    /// AND pre-buffers an AVPlayerItem for the immediate next track for zero-gap transitions!
     private func schedulePrewarmNextTracks() {
         prewarmTask?.cancel()
-        let nextIdx = currentIndex + 1
-        guard nextIdx < queue.count else { return }
+        guard !queue.isEmpty else { return }
+
+        let nextIdx: Int
+        if currentIndex + 1 < queue.count {
+            nextIdx = currentIndex + 1
+        } else if repeatMode == .all {
+            nextIdx = 0
+        } else {
+            return
+        }
 
         let nextTrack = queue[nextIdx]
+        if nextTrack.id == currentTrack?.id && queue.count == 1 {
+            return
+        }
         if prewarmedTrackID == nextTrack.id && prewarmedItem != nil {
             return
         }
 
-        let upcomingTwo = Array(queue[nextIdx..<min(queue.count, nextIdx + 2)])
+        var upcomingTwo: [Track] = [nextTrack]
+        if nextIdx + 1 < queue.count {
+            upcomingTwo.append(queue[nextIdx + 1])
+        } else if repeatMode == .all && queue.count > 1 && nextIdx != 0 {
+            upcomingTwo.append(queue[0])
+        }
+
         let quality = preferredQuality
         let session = authManager?.session
         let preferDirect = isDSPActive
@@ -1507,20 +2079,26 @@ final class AudioPlayerEngine {
                     let asset = AVURLAsset(
                         url: primary.url,
                         options: [
-                            AVURLAssetHTTPUserAgentKey: primary.userAgent,
-                            AVURLAssetPreferPreciseDurationAndTimingKey: true
+                            AVURLAssetHTTPUserAgentKey: primary.userAgent
                         ]
                     )
-                    // Pre-load metadata/moov atoms off-main-thread before creating AVPlayerItem
                     _ = try? await asset.load(.isPlayable, .duration)
                     guard !Task.isCancelled, !(self.isDSPActive && primary.isHLS) else { return }
 
                     let item = AVPlayerItem(asset: asset)
-                    item.preferredForwardBufferDuration = 12
+                    item.preferredForwardBufferDuration = 4.0
                     item.audioTimePitchAlgorithm = self.pitchShiftWithSpeed ? .varispeed : .spectral
 
-                    if self.queue.indices.contains(self.currentIndex + 1),
-                       self.queue[self.currentIndex + 1].id == nextTrack.id {
+                    let expectedNextID: String?
+                    if self.queue.indices.contains(self.currentIndex + 1) {
+                        expectedNextID = self.queue[self.currentIndex + 1].id
+                    } else if self.repeatMode == .all {
+                        expectedNextID = self.queue.first?.id
+                    } else {
+                        expectedNextID = nil
+                    }
+
+                    if expectedNextID == nextTrack.id {
                         self.prewarmedTrackID = nextTrack.id
                         self.prewarmedItem = item
                         self.prewarmedPlan = plan
@@ -1579,8 +2157,7 @@ final class AudioPlayerEngine {
         let asset = AVURLAsset(
             url: stream.url,
             options: [
-                AVURLAssetHTTPUserAgentKey: stream.userAgent,
-                AVURLAssetPreferPreciseDurationAndTimingKey: true
+                AVURLAssetHTTPUserAgentKey: stream.userAgent
             ]
         )
         let item = AVPlayerItem(asset: asset)
@@ -1608,9 +2185,12 @@ final class AudioPlayerEngine {
 
         itemStatusObservation?.invalidate()
         startupWatchdogTask?.cancel()
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
 
         item.audioTimePitchAlgorithm = pitchShiftWithSpeed ? .varispeed : .spectral
-        item.preferredForwardBufferDuration = 12
+        // Fast startup on remote streams (4.0s), then ramps up to 14.0s once actively playing
+        item.preferredForwardBufferDuration = isPlayingOffline ? 0 : 4.0
 
         let targetInitialSeek = (initialSeekSeconds ?? 0) > 0.2 ? initialSeekSeconds : nil
         activeInitialSeekIssuedForGen = -1
@@ -1622,6 +2202,7 @@ final class AudioPlayerEngine {
             isBuffering = true
         }
 
+        let loadGeneration = activeLoadGeneration
         itemStatusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] observedItem, _ in
             let status = observedItem.status
             let itemDuration = observedItem.duration.seconds
@@ -1637,6 +2218,10 @@ final class AudioPlayerEngine {
                     if itemDuration.isFinite && itemDuration > 0 {
                         let cleanDuration = self.sanitizedDuration(reported: itemDuration)
                         self.duration = cleanDuration
+                        if self.knownTrackDuration == nil && cleanDuration > 10 {
+                            self.knownTrackDuration = cleanDuration
+                        }
+                        self.maybeRefetchLyricsWithResolvedDuration(cleanDuration, expectedGeneration: loadGeneration)
                         // Clamp AVPlayerItem end time whenever CoreMedia doubled an fMP4 container
                         if let known = self.knownTrackDuration, known > 10, itemDuration > known * 1.18,
                            let currentItem = self.player.currentItem {
@@ -1675,7 +2260,15 @@ final class AudioPlayerEngine {
                                 guard let self,
                                       self.activeItemGeneration == itemGeneration,
                                       self.activeSeekID == initialSeekToken else { return }
-                                guard finished else { return }
+                                guard finished else {
+                                    self.pendingInitialSeekSeconds = nil
+                                    self.awaitingInitialSeekCompletion = false
+                                    self.isSeeking = false
+                                    self.isBuffering = false
+                                    self.shouldFadeInCurrentItem = false
+                                    self.cancelVolumeFade(restoreVolume: true)
+                                    return
+                                }
                                 self.pendingInitialSeekSeconds = nil
                                 self.awaitingInitialSeekCompletion = false
                                 self.startupWatchdogTask?.cancel()
@@ -1686,7 +2279,13 @@ final class AudioPlayerEngine {
                                     self.player.automaticallyWaitsToMinimizeStalling = true
                                     self.player.rate = self.effectivePlaybackRate
                                     self.isPlaying = true
+                                    if self.shouldFadeInCurrentItem {
+                                        self.shouldFadeInCurrentItem = false
+                                        self.performVolumeFadeIn(durationMs: 180, steps: 9)
+                                    }
                                 } else {
+                                    self.shouldFadeInCurrentItem = false
+                                    self.cancelVolumeFade(restoreVolume: true)
                                     self.player.pause()
                                     self.isPlaying = false
                                 }
@@ -1701,7 +2300,13 @@ final class AudioPlayerEngine {
                             self.player.automaticallyWaitsToMinimizeStalling = true
                             self.player.rate = self.effectivePlaybackRate
                             self.isPlaying = true
+                            if self.shouldFadeInCurrentItem {
+                                self.shouldFadeInCurrentItem = false
+                                self.performVolumeFadeIn(durationMs: 180, steps: 9)
+                            }
                         } else {
+                            self.shouldFadeInCurrentItem = false
+                            self.cancelVolumeFade(restoreVolume: true)
                             self.player.pause()
                             self.isPlaying = false
                         }
@@ -1710,6 +2315,7 @@ final class AudioPlayerEngine {
 
                 case .failed:
                     self.startupWatchdogTask?.cancel()
+                    self.stallRecoveryTask?.cancel()
                     self.advanceToNextFallbackCandidate(track: track, itemGeneration: itemGeneration)
 
                 case .unknown:
@@ -1722,9 +2328,11 @@ final class AudioPlayerEngine {
         }
 
         configureAudioSession()
-        // Keep automaticallyWaitsToMinimizeStalling = true + player.rate = playbackRate so HLS & MP4
-        // both start smoothly AND auto-resume cleanly after every manual seek!
         player.automaticallyWaitsToMinimizeStalling = true
+        if shouldFadeInCurrentItem && !startPaused {
+            isVolumeFading = true
+            player.volume = 0.0
+        }
         player.replaceCurrentItem(with: item)
         if targetInitialSeek != nil || startPaused {
             player.pause()
@@ -1735,7 +2343,7 @@ final class AudioPlayerEngine {
         if !isPlayingOffline {
             let startItemTime = player.currentTime().seconds
             startupWatchdogTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled else { return }
                 guard let self, self.activeItemGeneration == itemGeneration else { return }
                 let ready = self.player.currentItem?.status == .readyToPlay
@@ -1754,6 +2362,8 @@ final class AudioPlayerEngine {
 
     private func advanceToNextFallbackCandidate(track: Track, itemGeneration: Int) {
         guard activeItemGeneration == itemGeneration else { return }
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
         if isPlayingOffline {
             isSeeking = false
             pendingInitialSeekSeconds = nil
@@ -1778,22 +2388,38 @@ final class AudioPlayerEngine {
                 startPaused: carryPaused
             )
         } else {
-            isSeeking = false
-            pendingInitialSeekSeconds = nil
-            awaitingInitialSeekCompletion = false
-            pendingStartPaused = false
-            activateWebKitFallback(track: track, itemGeneration: itemGeneration)
+            activateWebKitFallback(
+                track: track,
+                itemGeneration: itemGeneration,
+                initialSeekSeconds: carrySeek,
+                startPaused: carryPaused
+            )
         }
     }
 
-    private func activateWebKitFallback(track: Track, itemGeneration: Int) {
+    private func activateWebKitFallback(
+        track: Track,
+        itemGeneration: Int,
+        initialSeekSeconds: Double? = nil,
+        startPaused: Bool = false
+    ) {
         guard activeItemGeneration == itemGeneration else { return }
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         startupWatchdogTask?.cancel()
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        cancelVolumeFade(restoreVolume: true)
 
         player.pause()
         player.replaceCurrentItem(with: nil)
+
+        // Preserve pending initial seek & paused state for WebKit fallback handoff
+        let targetSeek = (initialSeekSeconds ?? pendingInitialSeekSeconds)
+        pendingInitialSeekSeconds = (targetSeek ?? 0) > 0.2 ? targetSeek : nil
+        awaitingInitialSeekCompletion = (pendingInitialSeekSeconds != nil)
+        pendingStartPaused = startPaused
+        isSeeking = (pendingInitialSeekSeconds != nil)
 
         isUsingWebKitFallback = true
         activeStreamBadge = "YT WEB AUDIO"
@@ -1818,7 +2444,15 @@ final class AudioPlayerEngine {
             guard let self, self.isUsingWebKitFallback else { return }
             self.startupWatchdogTask?.cancel()
             self.isBuffering = false
-            if self.userRequestedPause || self.pendingStartPaused {
+            let keepPaused = self.userRequestedPause || self.pendingStartPaused
+            if let seekSec = self.pendingInitialSeekSeconds, seekSec > 0.2 {
+                self.pendingInitialSeekSeconds = nil
+                self.awaitingInitialSeekCompletion = false
+                self.isSeeking = false
+                self.currentTime = seekSec
+                self.webKitFallback.seek(to: seekSec, resume: !keepPaused)
+                self.isPlaying = !keepPaused
+            } else if keepPaused {
                 self.webKitFallback.pause()
                 self.isPlaying = false
             } else {
@@ -1837,13 +2471,17 @@ final class AudioPlayerEngine {
             if dur.isFinite && dur > 0 {
                 self.duration = dur
             }
-            let playingChanged = self.isPlaying != playing
-            self.isPlaying = playing
-            if playing {
+            if playing && self.userRequestedPause {
+                self.webKitFallback.pause()
+            }
+            let effectivePlaying = playing && !self.userRequestedPause
+            let playingChanged = self.isPlaying != effectivePlaying
+            self.isPlaying = effectivePlaying
+            if effectivePlaying {
                 self.isBuffering = false
             }
-            self.accumulateListeningProgress(isActivelyPlaying: playing && !self.isBuffering)
-            self.updateBeatEnergyMeter(isActivelyPlaying: playing && !self.isBuffering)
+            self.accumulateListeningProgress(isActivelyPlaying: effectivePlaying && !self.isBuffering)
+            self.updateBeatEnergyMeter(isActivelyPlaying: effectivePlaying && !self.isBuffering)
             if playingChanged {
                 self.updateNowPlayingPlaybackInfo()
             }
@@ -1912,7 +2550,7 @@ final class AudioPlayerEngine {
         updateNowPlayingPlaybackInfo()
     }
 
-    // MARK: - Smart YouTube Music Radio Autoplay (History Priority #1 -> Popular High-View Priority #2)
+    // MARK: - Smart YouTube Music Radio Autoplay (Theme-Coherent Radio + Gated Familiarity)
 
     private func prefetchSmartRadioQueue(from track: Track) async {
         let generation = activeLoadGeneration
@@ -1920,7 +2558,7 @@ final class AudioPlayerEngine {
             let nextInfo = try await YTMusicClient.shared.fetchNextInfo(
                 videoId: track.id,
                 playlistId: track.playlistId,
-                preferPopularFamiliarMix: true,
+                preferPopularFamiliarMix: false,
                 session: authManager?.session
             )
             guard activeLoadGeneration == generation, currentTrack?.id == track.id else { return }
@@ -1932,7 +2570,8 @@ final class AudioPlayerEngine {
                     ytMusicHistory: combinedYTMusicHistory,
                     likedTrackIDs: likedTrackIDs,
                     localRecent: recentlyPlayed,
-                    recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                    recentlyPlayedSessionIDs: Set(playedSessionHistory),
+                    localPlayCounts: localPlayCountMap
                 ),
                 limit: 20
             )
@@ -1950,11 +2589,11 @@ final class AudioPlayerEngine {
     private func loadAutoplayRadio(from track: Track) async {
         let generation = activeLoadGeneration
         do {
-            // Always pass playlistId: nil so autoplay transitions into YT Music's infinite RDAMVM AutoMix
+            // Always pass playlistId: nil so autoplay transitions into YT Music's pure RDAMVM AutoMix
             let nextInfo = try await YTMusicClient.shared.fetchNextInfo(
                 videoId: track.id,
                 playlistId: nil,
-                preferPopularFamiliarMix: true,
+                preferPopularFamiliarMix: false,
                 session: authManager?.session
             )
             guard activeLoadGeneration == generation, currentTrack?.id == track.id else { return }
@@ -1966,7 +2605,8 @@ final class AudioPlayerEngine {
                     ytMusicHistory: combinedYTMusicHistory,
                     likedTrackIDs: likedTrackIDs,
                     localRecent: recentlyPlayed,
-                    recentlyPlayedSessionIDs: Set(playedSessionHistory)
+                    recentlyPlayedSessionIDs: Set(playedSessionHistory),
+                    localPlayCounts: localPlayCountMap
                 ),
                 limit: 20
             )
@@ -1989,12 +2629,43 @@ final class AudioPlayerEngine {
         }
     }
 
-    // MARK: - System Audio, Lock Screen & Dynamic Island Integration
+    // MARK: - System Audio, Uninterrupted Background Mix, Lock Screen & Dynamic Island Integration
 
-    private func configureAudioSession() {
+    func configureAudioSession(force: Bool = false) {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
+        let options: AVAudioSession.CategoryOptions = mixAudioInBackground
+            ? [.mixWithOthers, .allowBluetoothA2DP, .allowAirPlay]
+            : [.allowBluetoothA2DP, .allowAirPlay]
+
+        let needsCategoryUpdate = force || !isAudioSessionConfigured || lastAppliedMixOption != mixAudioInBackground
+        if needsCategoryUpdate {
+            do {
+                try session.setCategory(.playback, mode: .default, options: options)
+                lastAppliedMixOption = mixAudioInBackground
+                isAudioSessionConfigured = true
+            } catch {
+                #if DEBUG
+                print("[Aurora AudioSession] setCategory error: \(error.localizedDescription)")
+                #endif
+            }
+        }
+
+        do {
+            try session.setActive(true)
+        } catch {
+            #if DEBUG
+            print("[Aurora AudioSession] setActive error: \(error.localizedDescription)")
+            #endif
+        }
+    }
+
+    func refreshForegroundAudioHealth() {
+        if currentTrack != nil && isPlaying && !userRequestedPause {
+            configureAudioSession(force: false)
+        }
+        if currentTrack != nil {
+            updateNowPlayingPlaybackInfo()
+        }
     }
 
     private func configureTimeObserver() {
@@ -2021,37 +2692,48 @@ final class AudioPlayerEngine {
                         return
                     }
                 }
-                // Smooth Auvalys-style Crossfade ramp near track end (pauses cleanly to avoid volume spike / double end!)
-                if !self.isSeeking,
-                   self.crossfadeSeconds >= 1.0,
-                   self.duration > self.crossfadeSeconds + 8.0,
-                   self.isPlaying,
-                   self.repeatMode != .one {
-                    let remaining = self.duration - sec
-                    if remaining <= self.crossfadeSeconds && remaining > 0.25 {
-                        let fade = max(0.05, min(1.0, Float(remaining / self.crossfadeSeconds)))
-                        self.player.volume = fade
-                    } else if remaining <= 0.25 && !self.hasTriggeredCrossfadeEnd {
-                        self.hasTriggeredCrossfadeEnd = true
-                        self.player.pause()
-                        self.handleTrackEnded()
-                        return
-                    } else if sec < min(1.5, self.crossfadeSeconds * 0.4) {
-                        let fadeIn = max(0.25, min(1.0, Float(sec / max(0.4, min(1.5, self.crossfadeSeconds * 0.4)))))
-                        self.player.volume = fadeIn
+
+                // NEVER fight smoothPause / smoothResume / track-swap volume fades!
+                if !self.isVolumeFading {
+                    // Smooth Crossfade ramp near track end
+                    if !self.isSeeking,
+                       self.crossfadeSeconds >= 1.0,
+                       self.duration > self.crossfadeSeconds + 8.0,
+                       self.isPlaying,
+                       self.repeatMode != .one {
+                        let remaining = self.duration - sec
+                        if remaining <= self.crossfadeSeconds && remaining > 0.25 {
+                            let fade = max(0.05, min(1.0, Float(remaining / self.crossfadeSeconds)))
+                            self.player.volume = fade
+                        } else if remaining <= 0.25 && !self.hasTriggeredCrossfadeEnd {
+                            self.hasTriggeredCrossfadeEnd = true
+                            self.player.pause()
+                            self.handleTrackEnded()
+                            return
+                        } else if sec < min(1.5, self.crossfadeSeconds * 0.4) {
+                            let fadeIn = max(0.25, min(1.0, Float(sec / max(0.4, min(1.5, self.crossfadeSeconds * 0.4)))))
+                            self.player.volume = fadeIn
+                        } else if self.player.volume < 0.99 {
+                            self.player.volume = 1.0
+                        }
                     } else if self.player.volume < 0.99 {
                         self.player.volume = 1.0
                     }
-                } else if self.player.volume < 0.99 {
-                    self.player.volume = 1.0
                 }
+
                 let status = self.player.timeControlStatus
                 self.isBuffering = (status == .waitingToPlayAtSpecifiedRate)
                 if status == .playing {
-                    self.isPlaying = true
+                    if !self.userRequestedPause {
+                        self.isPlaying = true
+                    }
                     self.isBuffering = false
+                    // Ramp remote forward buffer from 4.0s startup to 14.0s steady-state once playing
+                    if !self.isPlayingOffline && currentItem.preferredForwardBufferDuration < 14.0 {
+                        currentItem.preferredForwardBufferDuration = 14.0
+                    }
                 }
-                let activelyPlaying = (status == .playing && !self.isSeeking && !self.isBuffering)
+                let activelyPlaying = (status == .playing && !self.isSeeking && !self.isBuffering && !self.userRequestedPause)
                 self.accumulateListeningProgress(isActivelyPlaying: activelyPlaying)
                 self.updateBeatEnergyMeter(isActivelyPlaying: activelyPlaying)
             }
@@ -2063,17 +2745,58 @@ final class AudioPlayerEngine {
                 guard let self, !self.isUsingWebKitFallback else { return }
                 switch status {
                 case .playing:
+                    self.stallRecoveryTask?.cancel()
+                    self.stallRecoveryTask = nil
                     self.isBuffering = false
-                    self.isPlaying = true
+                    if !self.userRequestedPause {
+                        self.isPlaying = true
+                    }
+                    if !self.isPlayingOffline,
+                       let liveItem = self.player.currentItem,
+                       liveItem.preferredForwardBufferDuration < 14.0 {
+                        liveItem.preferredForwardBufferDuration = 14.0
+                    }
                 case .waitingToPlayAtSpecifiedRate:
                     self.isBuffering = true
+                    if !self.isPlayingOffline,
+                       !self.userRequestedPause,
+                       !self.pendingStartPaused,
+                       !self.isSeeking,
+                       !self.awaitingInitialSeekCompletion,
+                       self.player.currentItem?.status == .readyToPlay,
+                       let track = self.currentTrack {
+                        let itemGen = self.activeItemGeneration
+                        let stalledAtTime = self.player.currentTime().seconds
+                        self.stallRecoveryTask?.cancel()
+                        self.stallRecoveryTask = Task { [weak self] in
+                            try? await Task.sleep(nanoseconds: 6_000_000_000)
+                            guard !Task.isCancelled, let self,
+                                  self.activeItemGeneration == itemGen,
+                                  !self.userRequestedPause,
+                                  !self.pendingStartPaused,
+                                  !self.isSeeking,
+                                  !self.awaitingInitialSeekCompletion,
+                                  !self.isUsingWebKitFallback,
+                                  self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else {
+                                return
+                            }
+                            let nowTime = self.player.currentTime().seconds
+                            let progressed = nowTime.isFinite && stalledAtTime.isFinite && abs(nowTime - stalledAtTime) > 0.25
+                            if !progressed {
+                                self.advanceToNextFallbackCandidate(track: track, itemGeneration: itemGen)
+                            }
+                        }
+                    }
                 case .paused:
+                    self.stallRecoveryTask?.cancel()
+                    self.stallRecoveryTask = nil
                     if self.player.currentItem?.status == .readyToPlay {
                         self.isBuffering = false
                     }
                 @unknown default:
                     break
                 }
+                self.updateNowPlayingPlaybackInfo()
             }
         }
     }
@@ -2099,46 +2822,64 @@ final class AudioPlayerEngine {
 
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
+            guard let self, self.actionableTrackLock.withLock({ $0 }) else {
+                return .noActionableNowPlayingItem
+            }
             Task { @MainActor in
-                if self?.isPlaying == false { self?.togglePlayPause() }
+                if !self.isPlaying { self.smoothResume() }
             }
             return .success
         }
 
         center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak self] _ in
+            guard let self, self.actionableTrackLock.withLock({ $0 }) else {
+                return .noActionableNowPlayingItem
+            }
             Task { @MainActor in
-                if self?.isPlaying == true { self?.togglePlayPause() }
+                if self.isPlaying { self.smoothPause() }
             }
             return .success
         }
 
         center.togglePlayPauseCommand.isEnabled = true
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
+            guard let self, self.actionableTrackLock.withLock({ $0 }) else {
+                return .noActionableNowPlayingItem
+            }
+            Task { @MainActor in self.togglePlayPause() }
             return .success
         }
 
         center.nextTrackCommand.isEnabled = true
         center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.skipNext() }
+            guard let self, self.actionableTrackLock.withLock({ $0 }) else {
+                return .noActionableNowPlayingItem
+            }
+            Task { @MainActor in self.skipNext() }
             return .success
         }
 
         center.previousTrackCommand.isEnabled = true
         center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.skipPrevious() }
+            guard let self, self.actionableTrackLock.withLock({ $0 }) else {
+                return .noActionableNowPlayingItem
+            }
+            Task { @MainActor in self.skipPrevious() }
             return .success
         }
 
         center.changePlaybackPositionCommand.isEnabled = true
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self, self.actionableTrackLock.withLock({ $0 }) else {
+                return .noActionableNowPlayingItem
+            }
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
             let targetTime = posEvent.positionTime
             Task { @MainActor in
-                self?.seek(to: targetTime)
+                self.seek(to: targetTime)
             }
             return .success
         }
@@ -2177,8 +2918,18 @@ final class AudioPlayerEngine {
         ) { [weak self] notification in
             let item = notification.object as? AVPlayerItem
             Task { @MainActor in
-                guard let self, !self.isUsingWebKitFallback, item === self.player.currentItem, self.isPlaying else { return }
-                self.player.playImmediately(atRate: self.effectivePlaybackRate)
+                guard let self,
+                      !self.isUsingWebKitFallback,
+                      let item,
+                      item === self.player.currentItem,
+                      self.isPlaying,
+                      !self.userRequestedPause else { return }
+                // Never spam playImmediately when buffer is empty; let AVPlayer buffer naturally
+                // (stallRecoveryTask handles >6s stalls cleanly).
+                if item.isPlaybackLikelyToKeepUp || !item.isPlaybackBufferEmpty {
+                    self.player.automaticallyWaitsToMinimizeStalling = true
+                    self.player.rate = self.effectivePlaybackRate
+                }
             }
         }
 
@@ -2190,30 +2941,40 @@ final class AudioPlayerEngine {
             guard let userInfo = notification.userInfo,
                   let typeRaw = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
-            let shouldResume: Bool
-            if let optRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                shouldResume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
-            } else {
-                shouldResume = false
-            }
+            let optionsRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let systemShouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
             Task { @MainActor in
                 guard let self else { return }
                 switch type {
                 case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying && !self.userRequestedPause
+                    self.cancelVolumeFade(restoreVolume: true)
+                    self.stallRecoveryTask?.cancel()
                     self.lastPlaybackTickDate = nil
                     self.flushTrackedListeningSeconds(resetForNewPlay: false)
                     self.pauseActiveBackend()
                     self.isPlaying = false
                     self.updateNowPlayingPlaybackInfo()
                 case .ended:
-                    if shouldResume {
-                        if self.isUsingWebKitFallback {
-                            self.webKitFallback.resume()
-                        } else {
-                            self.player.playImmediately(atRate: self.effectivePlaybackRate)
-                        }
-                        self.isPlaying = true
-                        self.updateNowPlayingPlaybackInfo()
+                    let allowResume = self.mixAudioInBackground ? true : systemShouldResume
+                    let shouldAutoResume = self.wasPlayingBeforeInterruption && !self.userRequestedPause && allowResume
+                    self.wasPlayingBeforeInterruption = false
+                    guard shouldAutoResume, self.currentTrack != nil else { return }
+
+                    let session = AVAudioSession.sharedInstance()
+                    var activated = false
+                    do {
+                        try session.setActive(true)
+                        activated = true
+                    } catch {
+                        // Retry once after 180ms while call/game audio hardware finishes releasing
+                        try? await Task.sleep(nanoseconds: 180_000_000)
+                        guard !Task.isCancelled, !self.userRequestedPause, self.currentTrack != nil else { return }
+                        self.configureAudioSession(force: true)
+                        activated = (try? session.setActive(true)) != nil
+                    }
+                    if activated && !self.userRequestedPause && self.currentTrack != nil {
+                        self.smoothResume()
                     }
                 @unknown default:
                     break
@@ -2231,11 +2992,40 @@ final class AudioPlayerEngine {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                   reason == .oldDeviceUnavailable else { return }
             Task { @MainActor in
-                self?.lastPlaybackTickDate = nil
-                self?.flushTrackedListeningSeconds(resetForNewPlay: false)
-                self?.pauseActiveBackend()
-                self?.isPlaying = false
-                self?.updateNowPlayingPlaybackInfo()
+                guard let self else { return }
+                self.userRequestedPause = true
+                self.wasPlayingBeforeInterruption = false
+                self.cancelVolumeFade(restoreVolume: true)
+                self.stallRecoveryTask?.cancel()
+                self.lastPlaybackTickDate = nil
+                self.flushTrackedListeningSeconds(resetForNewPlay: false)
+                self.pauseActiveBackend()
+                self.isPlaying = false
+                self.updateNowPlayingPlaybackInfo()
+            }
+        }
+
+        mediaServicesResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isAudioSessionConfigured = false
+                self.configureAudioSession(force: true)
+                if let track = self.currentTrack {
+                    let resumePos = self.currentTime
+                    let keepPaused = !self.isPlaying || self.userRequestedPause
+                    self.startLoadingTrack(
+                        track,
+                        forceRefresh: false,
+                        startPaused: keepPaused,
+                        initialSeekSeconds: resumePos > 0.5 ? resumePos : nil,
+                        fadeInOnReady: !keepPaused,
+                        recordHistory: false
+                    )
+                }
             }
         }
     }
@@ -2244,11 +3034,11 @@ final class AudioPlayerEngine {
         if repeatMode == .one {
             flushTrackedListeningSeconds(resetForNewPlay: true)
             hasTriggeredCrossfadeEnd = false
-            player.volume = 1.0
+            cancelVolumeFade(restoreVolume: true)
             seek(to: 0, forceResume: true)
         } else {
             flushTrackedListeningSeconds(resetForNewPlay: false)
-            skipNext()
+            advanceToNextTrack(isAutoEnd: true)
         }
     }
 
@@ -2279,8 +3069,8 @@ final class AudioPlayerEngine {
     private func recordSessionPlay(_ trackID: String) {
         playedSessionHistory.removeAll { $0 == trackID }
         playedSessionHistory.append(trackID)
-        if playedSessionHistory.count > 12 {
-            playedSessionHistory.removeFirst(playedSessionHistory.count - 12)
+        if playedSessionHistory.count > 50 {
+            playedSessionHistory.removeFirst(playedSessionHistory.count - 50)
         }
     }
 
@@ -2300,7 +3090,9 @@ final class AudioPlayerEngine {
         ]
         recentlyPlayed = demoTracks
         currentTrack = demoTracks[0]
+        dominantArtworkColor = AuralysTheme.accentCyan
         queue = demoTracks
+        originalPlaylistOrder = demoTracks
         currentIndex = 0
         duration = 213
         currentTime = 72

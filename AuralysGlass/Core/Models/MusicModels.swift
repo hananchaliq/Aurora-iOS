@@ -259,13 +259,31 @@ struct SearchResults: Sendable {
 
 // MARK: - Lyrics
 
-struct LyricLine: Identifiable, Equatable, Sendable {
-    let id: Int
-    let timeSeconds: Double?
+struct LyricWordCue: Codable, Equatable, Sendable {
+    let timeSeconds: Double
     let text: String
 }
 
-struct TrackLyrics: Sendable {
+struct LyricLine: Identifiable, Codable, Equatable, Sendable {
+    let id: Int
+    let timeSeconds: Double?
+    let text: String
+    let wordCues: [LyricWordCue]?
+
+    init(
+        id: Int,
+        timeSeconds: Double?,
+        text: String,
+        wordCues: [LyricWordCue]? = nil
+    ) {
+        self.id = id
+        self.timeSeconds = timeSeconds
+        self.text = text
+        self.wordCues = wordCues
+    }
+}
+
+struct TrackLyrics: Codable, Equatable, Sendable {
     let lines: [LyricLine]
     let isSynced: Bool
     let source: String

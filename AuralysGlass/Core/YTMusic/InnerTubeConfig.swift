@@ -6,6 +6,7 @@ enum InnerTubeClientProfile: Sendable {
     case visionOS102
     case iosProducer
     case ios
+    case androidVR
 
     var clientId: String {
         switch self {
@@ -13,6 +14,7 @@ enum InnerTubeClientProfile: Sendable {
         case .visionOS01, .visionOS102: return "101"
         case .iosProducer: return "92"
         case .ios: return "5"
+        case .androidVR: return "28"
         }
     }
 
@@ -23,22 +25,23 @@ enum InnerTubeClientProfile: Sendable {
         case .visionOS102: return "1.02"
         case .iosProducer: return "0.10"
         case .ios: return "21.26.4"
+        case .androidVR: return "1.60.19"
         }
     }
 
-    /// Metrolist 2026 playback rule: VISIONOS & IOS_PRODUCER must be unauthenticated (no Cookie/SAPISID)
+    /// Metrolist 2026 playback rule: VISIONOS, IOS, ANDROID_VR & IOS_PRODUCER must be unauthenticated (no Cookie/SAPISID)
     /// so YouTube serves full-speed, tokenless, non-throttled audio streams.
     var loginSupported: Bool {
         switch self {
         case .webRemix: return true
-        case .visionOS01, .visionOS102, .iosProducer, .ios: return false
+        case .visionOS01, .visionOS102, .iosProducer, .ios, .androidVR: return false
         }
     }
 
     var requiresVisitorData: Bool {
         switch self {
         case .visionOS01, .visionOS102: return true
-        case .webRemix, .iosProducer, .ios: return false
+        case .webRemix, .iosProducer, .ios, .androidVR: return false
         }
     }
 
@@ -46,7 +49,7 @@ enum InnerTubeClientProfile: Sendable {
         switch self {
         case .webRemix, .visionOS01, .visionOS102:
             return "https://music.youtube.com/youtubei/v1"
-        case .iosProducer, .ios:
+        case .iosProducer, .ios, .androidVR:
             return "https://www.youtube.com/youtubei/v1"
         }
     }
@@ -55,7 +58,7 @@ enum InnerTubeClientProfile: Sendable {
         switch self {
         case .webRemix, .visionOS01, .visionOS102:
             return "https://music.youtube.com"
-        case .iosProducer, .ios:
+        case .iosProducer, .ios, .androidVR:
             return "https://www.youtube.com"
         }
     }
@@ -72,6 +75,8 @@ enum InnerTubeClientProfile: Sendable {
             return "com.google.ios.youtubeproducer/0.10 (iPhone16,2; U; CPU iOS 18_6_2 like Mac OS X;)"
         case .ios:
             return "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        case .androidVR:
+            return "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         }
     }
 
@@ -131,6 +136,17 @@ enum InnerTubeClientProfile: Sendable {
                 "deviceModel": "iPhone16,2",
                 "osName": "iPhone",
                 "osVersion": "18.3.2.22D82",
+                "hl": hl,
+                "gl": gl
+            ]
+        case .androidVR:
+            dict = [
+                "clientName": "ANDROID_VR",
+                "clientVersion": clientVersion,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
                 "hl": hl,
                 "gl": gl
             ]

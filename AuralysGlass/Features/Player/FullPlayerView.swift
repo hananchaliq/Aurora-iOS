@@ -215,29 +215,32 @@ struct FullPlayerView: View {
 
             Spacer()
 
-            // Clean Aurora Music Brand Pill + Live Beat-Reactive Spectrum (tappable for Audio FX)
-            Button {
-                Haptics.light()
-                showAudioFXSheet = true
-            } label: {
-                HStack(spacing: 7) {
-                    LiveAudioVisualizerBars(
-                        isPlaying: player.isPlaying,
-                        energy: player.audioEnergyLevel,
-                        barCount: 3,
-                        tint: player.isPlayingOffline ? AuralysTheme.accentMint : .white.opacity(0.92),
-                        barWidth: 2.2,
-                        maxHeight: 11
-                    )
-                    Text("Aurora Music")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.95))
+            // Clean minimal playback context label (no vanity brand pill)
+            VStack(spacing: 2) {
+                HStack(spacing: 6) {
+                    if player.isPlaying {
+                        LiveAudioVisualizerBars(
+                            isPlaying: true,
+                            energy: player.audioEnergyLevel,
+                            barCount: 3,
+                            tint: player.isPlayingOffline ? AuralysTheme.accentMint : .white.opacity(0.80),
+                            barWidth: 2.0,
+                            maxHeight: 9
+                        )
+                    }
+                    Text(player.activeQueueContextLabel)
+                        .font(AuroraTypography.micro.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.76))
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
-                .liquidGlass(.capsule, interactive: true)
+                if let album = track.album, !album.isEmpty {
+                    Text(album)
+                        .font(.system(size: 12, weight: .semibold, design: .default))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                }
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: 200)
 
             Spacer()
 
@@ -539,38 +542,20 @@ struct FullPlayerView: View {
                 Haptics.selection()
                 player.cycleShuffleMode()
             } label: {
-                ZStack {
-                    if player.shuffleMode == .smart {
-                        Circle()
-                            .fill(AuralysTheme.accentMint.opacity(0.18))
-                            .frame(width: 42, height: 42)
-                    }
+                VStack(spacing: 4) {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(
+                            player.shuffleMode == .smart
+                                ? AuralysTheme.accentMint
+                                : (player.shuffleMode == .standard ? AuralysTheme.accentCyan : AuralysTheme.textSecondary)
+                        )
+                        .symbolEffect(.bounce, value: player.shuffleMode)
 
-                    VStack(spacing: 3) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(
-                                    player.shuffleMode == .smart
-                                        ? AuralysTheme.accentMint
-                                        : (player.shuffleMode == .standard ? AuralysTheme.accentCyan : AuralysTheme.textSecondary)
-                                )
-                                .symbolEffect(.bounce, value: player.shuffleMode)
-
-                            if player.shuffleMode == .smart {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 9.5, weight: .black))
-                                    .foregroundStyle(AuralysTheme.accentMint)
-                                    .offset(x: 7, y: -6)
-                                    .transition(.scale.combined(with: .opacity))
-                            }
-                        }
-
-                        Circle()
-                            .fill(player.shuffleMode == .smart ? AuralysTheme.accentMint : AuralysTheme.accentCyan)
-                            .frame(width: 4, height: 4)
-                            .opacity(player.shuffleMode == .off ? 0 : 1)
-                    }
+                    Capsule()
+                        .fill(player.shuffleMode == .smart ? AuralysTheme.accentMint : AuralysTheme.accentCyan)
+                        .frame(width: player.shuffleMode == .smart ? 10 : 4, height: 4)
+                        .opacity(player.shuffleMode == .off ? 0 : 1)
                 }
                 .frame(width: 46, height: 46)
             }

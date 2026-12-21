@@ -1,7 +1,10 @@
 import SwiftUI
 
-/// Apple Music-grade Synced Karaoke Lyrics with rock-solid auto-scroll, manual-scroll pause + "Ikuti lirik" pill,
-/// 1-Tap Auto-Translation (`Asli` / `ID` / `EN`), and clean matte typography (zero alay neon glow).
+/// Apple Music-grade Synced Karaoke Lyrics (Aurora v1.6.0):
+/// - Zero layout reflow jitter: consistent `22pt .bold` metrics with GPU `scaleEffect(1.0 / 0.90)` emphasis
+/// - Respects Enhanced LRC (`<mm:ss.xx>`) word cues when present, with vocal-paced CJK-safe fallback fill
+/// - Sleek inline timing calibration (`-0.2s` / `0.0s` tap-to-reset / `+0.2s`) persisted per user
+/// - Smooth spring auto-scroll (`0.42 / 0.86`) to upper-third (`y: 0.35`) + delayed initial mid-song snap
 struct SyncedLyricsView: View {
     let onOpenStoryCard: () -> Void
 
@@ -12,9 +15,14 @@ struct SyncedLyricsView: View {
     @State private var isTranslating = false
     @State private var userScrollPaused = false
     @State private var resumeScrollTask: Task<Void, Never>?
+    @State private var initialSnapTask: Task<Void, Never>?
+
+    private static let scrollAnchor = UnitPoint(x: 0.5, y: 0.35)
+    private static let scrollSpring = Animation.spring(response: 0.42, dampingFraction: 0.86)
 
     private var currentSyncedTime: Double {
-        player.currentTime + 0.16 + player.lyricsTimingOffsetSeconds
+        let rateLead = 0.15 * Double(max(0.5, player.playbackRate))
+        return player.currentTime + rateLead + player.lyricsTimingOffsetSeconds
     }
 
     private var activeLineIndex: Int? {
@@ -46,7 +54,7 @@ struct SyncedLyricsView: View {
                         .tint(.white)
                         .scaleEffect(1.1)
                     Text("Mencari lirik lagu...")
-                        .font(.subheadline.weight(.medium))
+                        .font(AuroraTypography.subhead)
                         .foregroundStyle(AuralysTheme.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -67,6 +75,9 @@ struct SyncedLyricsView: View {
                 }
                 .onDisappear {
                     resumeScrollTask?.cancel()
+                    resumeScrollTask = nil
+                    initialSnapTask?.cancel()
+                    initialSnapTask = nil
                 }
             } else {
                 VStack(spacing: 12) {
@@ -74,10 +85,10 @@ struct SyncedLyricsView: View {
                         .font(.system(size: 38, weight: .light))
                         .foregroundStyle(AuralysTheme.textTertiary)
                     Text("Lirik belum tersedia")
-                        .font(.headline.weight(.bold))
+                        .font(AuroraTypography.cardTitle)
                         .foregroundStyle(AuralysTheme.textPrimary)
                     Text("Lirik untuk lagu ini belum ditemukan atau lagu bersifat instrumental.")
-                        .font(.subheadline)
+                        .font(AuroraTypography.subhead)
                         .foregroundStyle(AuralysTheme.textSecondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 36)
@@ -92,7 +103,7 @@ struct SyncedLyricsView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: 20) {
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { idx, line in
                             let isActive = idx == activeLineIndex
                             let isPast = activeLineIndex.map { idx < $0 } ?? false
@@ -101,37 +112,35 @@ struct SyncedLyricsView: View {
                             Button {
                                 if let seekTime = line.timeSeconds {
                                     Haptics.light()
+                                    resumeScrollTask?.cancel()
                                     userScrollPaused = false
-                                    player.seek(
-                                        to: max(0, seekTime - player.lyricsTimingOffsetSeconds),
-                                        forceResume: true
-                                    )
+                                    let adjustedSeek = max(0, seekTime - player.lyricsTimingOffsetSeconds)
+                                    player.seek(to: adjustedSeek, forceResume: true)
+                                    withAnimation(Self.scrollSpring) {
+                                        proxy.scrollTo(line.id, anchor: Self.scrollAnchor)
+                                    }
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     if isActive {
                                         wordByWordKaraokeText(
-                                            text: line.text,
+                                            line: line,
                                             lineStart: line.timeSeconds ?? 0,
                                             lineEnd: nextLineTime ?? ((line.timeSeconds ?? 0) + 4.2)
                                         )
                                     } else {
                                         Text(line.text)
-                                            .font(.system(
-                                                size: 21,
-                                                weight: .semibold,
-                                                design: .default
-                                            ))
+                                            .font(.system(size: 22, weight: .bold, design: .default))
                                             .tracking(-0.35)
                                             .foregroundStyle(
-                                                isPast ? Color.white.opacity(0.28) : Color.white.opacity(0.46)
+                                                isPast ? Color.white.opacity(0.30) : Color.white.opacity(0.48)
                                             )
                                     }
 
                                     if translationLanguage != .off,
                                        let translated = translations[line.id] {
                                         Text(translated)
-                                            .font(.system(size: isActive ? 15 : 13.5, weight: .medium, design: .default))
+                                            .font(.system(size: 14.5, weight: .medium, design: .default))
                                             .foregroundStyle(
                                                 isActive
                                                     ? AuralysTheme.accentCyan.opacity(0.95)
@@ -142,8 +151,8 @@ struct SyncedLyricsView: View {
                                 }
                                 .multilineTextAlignment(.leading)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .scaleEffect(isActive ? 1.0 : 0.96, anchor: .leading)
-                                .blur(radius: (!isActive && !isPast) ? 0.45 : 0)
+                                .scaleEffect(isActive ? 1.0 : 0.90, anchor: .leading)
+                                .blur(radius: (!isActive && !isPast) ? 0.35 : 0)
                                 .animation(AuralysTheme.lyricSpring, value: activeLineID)
                             }
                             .buttonStyle(.plain)
@@ -151,7 +160,8 @@ struct SyncedLyricsView: View {
                         }
                     }
                     .padding(.horizontal, 24)
-                    .padding(.vertical, 48)
+                    .padding(.top, 36)
+                    .padding(.bottom, 96)
                 }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 8).onChanged { _ in
@@ -162,7 +172,7 @@ struct SyncedLyricsView: View {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0.0),
-                            .init(color: .black, location: 0.08),
+                            .init(color: .black, location: 0.07),
                             .init(color: .black, location: 0.88),
                             .init(color: .clear, location: 1.0)
                         ],
@@ -172,18 +182,28 @@ struct SyncedLyricsView: View {
                 )
                 .onAppear {
                     if let id = activeLineID {
-                        proxy.scrollTo(id, anchor: .center)
+                        proxy.scrollTo(id, anchor: Self.scrollAnchor)
+                        // Delayed second snap after LazyVStack finishes initial layout when opening mid-song
+                        initialSnapTask?.cancel()
+                        initialSnapTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 85_000_000)
+                            guard !Task.isCancelled else { return }
+                            if !userScrollPaused, let currentID = activeLineID {
+                                proxy.scrollTo(currentID, anchor: Self.scrollAnchor)
+                            }
+                        }
                     }
                 }
                 .onChange(of: activeLineID) { _, newID in
                     guard let newID, !userScrollPaused else { return }
-                    withAnimation(.easeInOut(duration: 0.34)) {
-                        proxy.scrollTo(newID, anchor: .center)
+                    withAnimation(Self.scrollSpring) {
+                        proxy.scrollTo(newID, anchor: Self.scrollAnchor)
                     }
                 }
                 .onChange(of: player.currentTrack?.id) { _, _ in
                     userScrollPaused = false
                     resumeScrollTask?.cancel()
+                    initialSnapTask?.cancel()
                 }
 
                 if userScrollPaused, let id = activeLineID {
@@ -191,8 +211,8 @@ struct SyncedLyricsView: View {
                         Haptics.light()
                         userScrollPaused = false
                         resumeScrollTask?.cancel()
-                        withAnimation(.easeInOut(duration: 0.32)) {
-                            proxy.scrollTo(id, anchor: .center)
+                        withAnimation(Self.scrollSpring) {
+                            proxy.scrollTo(id, anchor: Self.scrollAnchor)
                         }
                     } label: {
                         Text("Ikuti lirik")
@@ -236,7 +256,7 @@ struct SyncedLyricsView: View {
                 }
 
                 Text("Lirik teks tanpa sinkronisasi waktu • Sumber: \(lyrics.source)")
-                    .font(.caption2.weight(.medium))
+                    .font(AuroraTypography.micro)
                     .foregroundStyle(AuralysTheme.textTertiary)
                     .padding(.top, 12)
             }
@@ -268,60 +288,161 @@ struct SyncedLyricsView: View {
         }
     }
 
-    // MARK: - Apple Music Matte Word-by-Word Karaoke Highlight
+    // MARK: - Vocal-Paced ELRC / Word-by-Word / CJK-Safe Karaoke Highlight
 
-    private func wordByWordKaraokeText(text: String, lineStart: Double, lineEnd: Double) -> Text {
-        let words = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
-        guard words.count > 1 else {
+    private func wordByWordKaraokeText(line: LyricLine, lineStart: Double, lineEnd: Double) -> Text {
+        let baseFont = Font.system(size: 22, weight: .bold, design: .default)
+
+        // 1) Enhanced LRC word-level cues when available
+        if let cues = line.wordCues, cues.count > 1 {
+            let now = currentSyncedTime
+            var combined = Text("")
+            for (idx, cue) in cues.enumerated() {
+                let nextCueTime = (idx + 1 < cues.count) ? cues[idx + 1].timeSeconds : lineEnd
+                let cueDur = max(0.18, nextCueTime - cue.timeSeconds)
+                let color: Color
+                if now >= cue.timeSeconds + cueDur * 0.45 {
+                    color = .white
+                } else if now >= cue.timeSeconds {
+                    let frac = min(1.0, max(0.0, (now - cue.timeSeconds) / (cueDur * 0.45)))
+                    color = Color.white.opacity(0.42 + 0.58 * frac)
+                } else {
+                    color = Color.white.opacity(0.36)
+                }
+                combined = combined + Text(cue.text)
+                    .font(baseFont)
+                    .tracking(-0.35)
+                    .foregroundColor(color)
+            }
+            return combined
+        }
+
+        // 2) Vocal-paced char-weighted karaoke fill (supports both space-delimited & CJK lyrics!)
+        let text = line.text
+        let rawWords = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        let tokens: [String]
+        let joinWithSpace: Bool
+        if rawWords.count > 1 {
+            tokens = rawWords
+            joinWithSpace = true
+        } else if text.count > 1 {
+            tokens = text.map(String.init)
+            joinWithSpace = false
+        } else {
             return Text(text)
-                .font(.system(size: 26, weight: .bold, design: .default))
+                .font(baseFont)
+                .tracking(-0.35)
                 .foregroundColor(.white)
         }
 
-        let span = max(0.8, min(8.0, lineEnd - lineStart))
-        let elapsed = max(0, currentSyncedTime - lineStart)
-        let progress = min(1.0, elapsed / span)
-        let totalChars = max(1, words.reduce(0) { $0 + $1.count + 1 })
+        let lineSpan = max(0.8, lineEnd - lineStart)
+        let estimatedVocalSpan = max(1.4, Double(text.count) * 0.085)
+        let vocalSpan = min(lineSpan, min(5.5, estimatedVocalSpan))
+        let elapsed = max(0.0, currentSyncedTime - lineStart)
+        let progress = min(1.0, elapsed / max(0.5, vocalSpan))
 
-        var charOffset = 0
+        let separatorWeight = joinWithSpace ? 1 : 0
+        let totalWeight = max(1, tokens.reduce(0) { $0 + max(1, $1.count) + separatorWeight })
+
+        var offset = 0
         var combined = Text("")
-        for (idx, word) in words.enumerated() {
-            let wordStartFrac = Double(charOffset) / Double(totalChars)
-            charOffset += word.count + 1
-            let wordMidFrac = Double(charOffset - word.count / 2) / Double(totalChars)
+        for (idx, token) in tokens.enumerated() {
+            let weight = max(1, token.count)
+            let startFrac = Double(offset) / Double(totalWeight)
+            let endFrac = Double(offset + weight) / Double(totalWeight)
+            offset += weight + separatorWeight
 
-            let color: Color
-            if progress >= wordMidFrac {
-                color = .white
-            } else if progress >= wordStartFrac {
-                color = Color.white.opacity(0.86)
+            let alpha: Double
+            if progress >= endFrac {
+                alpha = 1.0
+            } else if progress <= startFrac {
+                alpha = 0.36
             } else {
-                color = Color.white.opacity(0.38)
+                let local = (progress - startFrac) / max(0.001, endFrac - startFrac)
+                alpha = 0.36 + 0.64 * local
             }
 
-            let suffix = (idx < words.count - 1) ? " " : ""
-            combined = combined + Text(word + suffix)
-                .font(.system(size: 26, weight: .bold, design: .default))
-                .foregroundColor(color)
+            let suffix = (joinWithSpace && idx < tokens.count - 1) ? " " : ""
+            combined = combined + Text(token + suffix)
+                .font(baseFont)
+                .tracking(-0.35)
+                .foregroundColor(Color.white.opacity(alpha))
         }
         return combined
     }
 
-    // MARK: - Toolbar
+    // MARK: - Toolbar (Compact Timing Calibration + Translate + Poster)
+
+    private var formattedTimingOffset: String {
+        let val = player.lyricsTimingOffsetSeconds
+        if abs(val) < 0.05 { return "0.0s" }
+        return String(format: "%+.1fs", val)
+    }
+
+    private func adjustTimingOffset(by delta: Double) {
+        Haptics.selection()
+        let next = ((player.lyricsTimingOffsetSeconds + delta) * 10).rounded() / 10
+        player.lyricsTimingOffsetSeconds = max(-2.5, min(2.5, next))
+    }
 
     private func lyricsToolbar(lyrics: TrackLyrics) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Image(systemName: lyrics.isSynced ? "sparkles" : "text.quote")
-                        .font(.caption2.weight(.bold))
-                    Text(lyrics.isSynced ? "Lirik Sinkron" : lyrics.source)
-                        .font(.caption2.weight(.bold))
+                if lyrics.isSynced {
+                    // Sleek compact timing calibration control (-0.2s / 0.0s tap-to-reset / +0.2s)
+                    HStack(spacing: 2) {
+                        Button {
+                            adjustTimingOffset(by: -0.2)
+                        } label: {
+                            Text("-0.2s")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Mundurkan sinkronisasi lirik 0.2 detik")
+
+                        Button {
+                            Haptics.light()
+                            player.lyricsTimingOffsetSeconds = 0.0
+                        } label: {
+                            Text(formattedTimingOffset)
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(abs(player.lyricsTimingOffsetSeconds) >= 0.05 ? AuralysTheme.accentCyan : .white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Reset offset sinkronisasi lirik")
+
+                        Button {
+                            adjustTimingOffset(by: 0.2)
+                        } label: {
+                            Text("+0.2s")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Majukan sinkronisasi lirik 0.2 detik")
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .liquidGlass(.capsule)
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "text.quote")
+                            .font(.caption2.weight(.semibold))
+                        Text(lyrics.source)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.82))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .liquidGlass(.capsule)
                 }
-                .foregroundStyle(lyrics.isSynced ? AuralysTheme.accentCyan : .white.opacity(0.88))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .liquidGlass(.capsule)
 
                 Button {
                     Haptics.selection()

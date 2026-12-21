@@ -64,10 +64,21 @@ final class LiquidLoupePhysics {
     private(set) var activeIndex: Int = 0
     private(set) var isAnimating: Bool = false
 
-    // Tactile press feedback (clean spring without water ripple)
+    // Tactile press & WA/IG elastic overscroll feedback (clean spring, ZERO water ripple)
     private(set) var isMiniPlayerPressed: Bool = false
     private(set) var miniPressScale: CGFloat = 1.0
     @ObservationIgnored private var miniPressScaleVel: CGFloat = 0
+    private(set) var miniSwipeOffsetX: CGFloat = 0
+    @ObservationIgnored private var miniSwipeTarget: CGFloat = 0
+    @ObservationIgnored private var miniSwipeVel: CGFloat = 0
+    private(set) var barOverscrollX: CGFloat = 0
+    private(set) var barElasticScaleX: CGFloat = 1.0
+    private(set) var barElasticScaleY: CGFloat = 1.0
+    private(set) var barTapScale: CGFloat = 1.0
+    @ObservationIgnored private var barOverscrollTarget: CGFloat = 0
+    @ObservationIgnored private var barOverscrollVel: CGFloat = 0
+    @ObservationIgnored private var barTapScaleVel: CGFloat = 0
+    @ObservationIgnored private var tapBounceDecay: Double = 0
     private(set) var tabTapBounceIndex: Int? = nil
     @ObservationIgnored var onWakeLoupeMetal: (() -> Void)?
 
@@ -144,11 +155,19 @@ final class LiquidLoupePhysics {
         let dockW = Self.dockWidth(forContainerWidth: containerWidth)
         let actualTrackW = max(40, dockW - Self.barHorizontalInset * 2)
         let trackLeft = (containerWidth - actualTrackW) / 2.0
-        let cx = trackLeft + pos + (actualTrackW / CGFloat(Self.tabCount)) / 2.0
+        let cx = trackLeft + pos + (actualTrackW / CGFloat(Self.tabCount)) / 2.0 + barOverscrollX
         let stripH = Self.stripHeight(safeAreaBottom: safeAreaBottom)
         let margin = Self.bottomMargin(safeAreaBottom: safeAreaBottom)
         let cy = stripH - margin - Self.barHeight / 2.0
         return CGPoint(x: cx, y: cy)
+    }
+
+    /// Asymptotic rubber-band edge overscroll curve matching WhatsApp / Instagram iOS 26 dock feel.
+    nonisolated static func rubberBandOffset(forRawOverscroll raw: CGFloat, maxTravel: CGFloat = 12.0) -> CGFloat {
+        guard raw.isFinite, maxTravel.isFinite, raw != 0, maxTravel > 0 else { return 0 }
+        let sign: CGFloat = raw < 0 ? -1 : 1
+        let mag = abs(raw)
+        return sign * maxTravel * (1.0 - exp(-mag / (maxTravel * 2.6)))
     }
 
     func bind(config: LiquidGlassConfig, initialTabIndex: Int) {
@@ -212,6 +231,17 @@ final class LiquidLoupePhysics {
         wakeLoop()
     }
 
+    /// Drives the Mini-Player horizontal swipe offset on the exact same 120Hz spring shared by SwiftUI & Metal.
+    func setMiniSwipeOffset(_ x: CGFloat, animated: Bool) {
+        let safeX = x.isFinite ? x : 0
+        miniSwipeTarget = safeX
+        if !animated {
+            miniSwipeOffsetX = safeX
+            miniSwipeVel = 0
+        }
+        wakeLoop()
+    }
+
     func triggerTabPop(_ index: Int) {
         tabTapBounceIndex = index
         Task { @MainActor [weak self] in
@@ -244,8 +274,9 @@ final class LiquidLoupePhysics {
         }
 
         if isDragging {
-            let left = localXToPillLeft(localX)
+            let (left, rawOverscroll) = localXToPillLeftAndOverscroll(localX)
             posTarget = left
+            barOverscrollTarget = Self.rubberBandOffset(forRawOverscroll: rawOverscroll, maxTravel: 12.0)
             let idx = slotIndex(forPillLeft: left)
             if hoveredIndex != idx {
                 hoveredIndex = idx
@@ -260,8 +291,9 @@ final class LiquidLoupePhysics {
         isPointerDown = false
         let wasDragging = isDragging
         isDragging = false
+        barOverscrollTarget = 0
 
-        let left = localXToPillLeft(localX)
+        let (left, _) = localXToPillLeftAndOverscroll(localX)
         let targetIdx = slotIndex(forPillLeft: left)
 
         if !wasDragging && targetIdx == activeIndex {
@@ -273,6 +305,7 @@ final class LiquidLoupePhysics {
         activeIndex = targetIdx
         hoveredIndex = nil
         posTarget = CGFloat(targetIdx) * tabWidth
+        tapBounceDecay = 0.085
         if !wasDragging && switched {
             flightBoost = 0.28
         }
@@ -286,6 +319,8 @@ final class LiquidLoupePhysics {
         isPointerDown = false
         isDragging = false
         hoveredIndex = nil
+        barOverscrollTarget = 0
+        tapBounceDecay = 0
         posTarget = CGFloat(activeIndex) * tabWidth
         wakeLoop()
     }
@@ -293,15 +328,22 @@ final class LiquidLoupePhysics {
     // MARK: - Helpers
 
     private func localXToPillLeft(_ localX: CGFloat) -> CGFloat {
+        localXToPillLeftAndOverscroll(localX).left
+    }
+
+    private func localXToPillLeftAndOverscroll(_ localX: CGFloat) -> (left: CGFloat, rawOverscroll: CGFloat) {
         let tw = tabWidth
-        var desired = localX - tw / 2.0
+        let desired = localX - tw / 2.0
         let maxLeft = max(0, trackWidth - tw)
         if desired < 0 {
-            desired *= 0.22
+            let rubber = Self.rubberBandOffset(forRawOverscroll: desired, maxTravel: tw * 0.24)
+            return (rubber, desired)
         } else if desired > maxLeft {
-            desired = maxLeft + (desired - maxLeft) * 0.22
+            let rawOver = desired - maxLeft
+            let rubber = Self.rubberBandOffset(forRawOverscroll: rawOver, maxTravel: tw * 0.24)
+            return (maxLeft + rubber, rawOver)
         }
-        return desired
+        return (desired, 0)
     }
 
     private func slotIndex(forPillLeft left: CGFloat) -> Int {
@@ -363,15 +405,18 @@ final class LiquidLoupePhysics {
             return
         }
 
-        // 1. Pill Position Spring
-        let posStiff: Double = isDragging ? 460.0 : 250.0
-        let posDamp: Double = isDragging ? 31.0 : 21.0
+        // 1. Pill Position Spring (WA/IG iOS 26 calibrated snappier release)
+        let posStiff: Double = isDragging ? 520.0 : 285.0
+        let posDamp: Double = isDragging ? 32.0 : 18.8
         let posVelNext = (Double(posVel) + Double(posTarget - pos) * posStiff * dt) * exp(-posDamp * dt)
         posVel = CGFloat(posVelNext)
         pos += posVel * CGFloat(dt)
 
         if flightBoost > 0 {
             flightBoost = max(0, flightBoost - dt)
+        }
+        if tapBounceDecay > 0 {
+            tapBounceDecay = max(0, tapBounceDecay - dt)
         }
 
         let speed = abs(Double(posVel))
@@ -381,34 +426,72 @@ final class LiquidLoupePhysics {
 
         // 2. Inflate / Deflate Morph Spring
         morphTarget = wantLens ? 1.0 : 0.0
-        let morphStiff: Double = wantLens ? 310.0 : 210.0
-        let morphDamp: Double = wantLens ? 21.0 : 22.0
+        let morphStiff: Double = wantLens ? 360.0 : 240.0
+        let morphDamp: Double = wantLens ? 18.5 : 21.0
         let morphVelNext = (Double(morphVel) + Double(morphTarget - morph) * morphStiff * dt) * exp(-morphDamp * dt)
         morphVel = CGFloat(morphVelNext)
         morph += morphVel * CGFloat(dt)
 
         // 3. Velocity-Driven Jelly Squash & Stretch Spring
-        let desiredSquash = min(0.26, (speed / 1550.0) * jelly)
-        let squashVelNext = (Double(squashVel) + (desiredSquash - Double(squash)) * 300.0 * dt) * exp(-19.0 * dt)
+        let desiredSquash = min(0.28, (speed / 1450.0) * jelly)
+        let squashVelNext = (Double(squashVel) + (desiredSquash - Double(squash)) * 320.0 * dt) * exp(-17.5 * dt)
         squashVel = CGFloat(squashVelNext)
         squash += squashVel * CGFloat(dt)
 
-        // 4. Mini-Player Tactile Press Spring (0% CPU once settled, zero water ripple)
+        // 4. Whole-Bar Rubber-Band Edge Overscroll & Subtle Tap-Settle Bounce
+        let overStiff: Double = isDragging ? 460.0 : 275.0
+        let overDamp: Double = isDragging ? 30.0 : 17.5
+        let overVelNext = (Double(barOverscrollVel) + Double(barOverscrollTarget - barOverscrollX) * overStiff * dt) * exp(-overDamp * dt)
+        barOverscrollVel = CGFloat(overVelNext)
+        barOverscrollX += barOverscrollVel * CGFloat(dt)
+
+        let overMag = abs(barOverscrollX)
+        barElasticScaleX = 1.0 + min(0.036, overMag / 340.0)
+        barElasticScaleY = 1.0 - min(0.022, overMag / 520.0)
+
+        let barTapTarget: CGFloat
+        if isPointerDown && !isDragging {
+            barTapTarget = 0.988
+        } else if tapBounceDecay > 0 {
+            barTapTarget = 1.012
+        } else {
+            barTapTarget = 1.0
+        }
+        let tapVelNext = (Double(barTapScaleVel) + Double(barTapTarget - barTapScale) * 340.0 * dt) * exp(-19.0 * dt)
+        barTapScaleVel = CGFloat(tapVelNext)
+        barTapScale += barTapScaleVel * CGFloat(dt)
+
+        // 5. Mini-Player Tactile Press & Swipe Return Springs (0% CPU once settled, zero water ripple)
         let isHoldingAny = isPointerDown || isMiniPlayerPressed
         let miniTarget: CGFloat = isMiniPlayerPressed ? 0.972 : 1.0
         let miniVelNext = (Double(miniPressScaleVel) + Double(miniTarget - miniPressScale) * 420.0 * dt) * exp(-26.0 * dt)
         miniPressScaleVel = CGFloat(miniVelNext)
         miniPressScale += miniPressScaleVel * CGFloat(dt)
 
+        let swipeVelNext = (Double(miniSwipeVel) + Double(miniSwipeTarget - miniSwipeOffsetX) * 360.0 * dt) * exp(-21.0 * dt)
+        miniSwipeVel = CGFloat(swipeVelNext)
+        miniSwipeOffsetX += miniSwipeVel * CGFloat(dt)
+
         // Auto-pause loop once completely settled -> 0% idle CPU/battery
         let posSettled = distToTarget < 0.05 && speed < 0.4
         let morphSettled = abs(Double(morphTarget - morph)) < 0.002 && abs(Double(morphVel)) < 0.01
         let squashSettled = abs(Double(squash)) < 0.001 && abs(Double(squashVel)) < 0.01
+        let overSettled = abs(Double(barOverscrollTarget - barOverscrollX)) < 0.04 && abs(Double(barOverscrollVel)) < 0.25
+        let tapSettled = abs(Double(barTapTarget - barTapScale)) < 0.0008 && abs(Double(barTapScaleVel)) < 0.005
         let miniSettled = abs(Double(miniTarget - miniPressScale)) < 0.0008 && abs(Double(miniPressScaleVel)) < 0.005
+        let miniSwipeSettled = abs(Double(miniSwipeTarget - miniSwipeOffsetX)) < 0.05 && abs(Double(miniSwipeVel)) < 0.4
 
-        if !isHoldingAny && flightBoost <= 0 && posSettled && morphSettled && squashSettled && miniSettled {
+        if !isHoldingAny && flightBoost <= 0 && tapBounceDecay <= 0 && posSettled && morphSettled && squashSettled && overSettled && tapSettled && miniSettled && miniSwipeSettled {
             miniPressScale = miniTarget
             miniPressScaleVel = 0
+            miniSwipeOffsetX = miniSwipeTarget
+            miniSwipeVel = 0
+            barOverscrollX = 0
+            barOverscrollVel = 0
+            barElasticScaleX = 1.0
+            barElasticScaleY = 1.0
+            barTapScale = 1.0
+            barTapScaleVel = 0
             pos = posTarget
             posVel = 0
             morph = morphTarget

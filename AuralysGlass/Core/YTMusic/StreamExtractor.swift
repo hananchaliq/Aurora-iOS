@@ -169,26 +169,37 @@ enum AudioStreamSelector {
     }
 }
 
-/// Metrolist 2026-validated multi-client ad-free stream extractor with live HTTP 206 verification.
-/// Cascade order (empirically verified against YouTube GVS 2026):
-/// 1) VISIONOS 0.1 + fresh watch-config visitorData -> direct audio/mp4 (9.5 MB/s) + audio-only HLS fallback
-/// 2) VISIONOS 1.02 + fresh visitorData -> direct audio/mp4 + audio-only HLS
-/// 3) IOS_PRODUCER 0.10 -> progressive MP4 (handles Made-for-Kids & tracks restricted on VISIONOS)
+/// Fast multi-client ad-free stream extractor with task coalescing, concurrent probes, and immediate fast return.
+/// Cascade order:
+/// 1) VISIONOS 0.1 (cached visitor) -> 2) VISIONOS 0.1 (fresh visitor) -> 3) IOS
+/// 4) ANDROID_VR (Quest 3) -> 5) VISIONOS 1.02 -> 6) IOS_PRODUCER -> 7) WEB_REMIX (when signed-in)
 actor StreamExtractor {
     static let shared = StreamExtractor()
 
     private var planCache: [String: ResolvedPlaybackPlan] = [:]
-    private let probeSession: URLSession
+    private var inFlightPlans: [String: Task<ResolvedPlaybackPlan, Error>] = [:]
+    private var inFlightTokens: [String: UInt64] = [:]
+    private var keyRefreshEpoch: [String: UInt64] = [:]
+    private var cacheEpoch: UInt64 = 0
+    private var nextInFlightToken: UInt64 = 0
+    nonisolated private let probeSession: URLSession
 
     private init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 10
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 5.0
         self.probeSession = URLSession(configuration: config)
     }
 
     func clearCache() {
+        cacheEpoch &+= 1
         planCache.removeAll()
+        keyRefreshEpoch.removeAll()
+        for task in inFlightPlans.values {
+            task.cancel()
+        }
+        inFlightPlans.removeAll()
+        inFlightTokens.removeAll()
     }
 
     func cachedTrackCount() -> Int {
@@ -241,37 +252,113 @@ actor StreamExtractor {
         preferDirectForDSP: Bool = false
     ) async throws -> ResolvedPlaybackPlan {
         let cacheKey = "\(videoId)_\(quality.rawValue)"
-        if !forceRefresh, let cached = planCache[cacheKey], !cached.isExpired {
-            let ordered = AudioStreamSelector.orderedCandidates(
-                cached.candidates,
-                preferDirectForDSP: preferDirectForDSP
-            )
-            return ResolvedPlaybackPlan(candidates: ordered, durationSeconds: cached.durationSeconds)
+        let inFlightKey = "\(cacheKey)_\(preferDirectForDSP ? "dsp" : "std")"
+
+        if forceRefresh {
+            // Strictly evict stale URLs and supersede any stale in-flight resolution for this key
+            planCache.removeValue(forKey: cacheKey)
+            keyRefreshEpoch[cacheKey, default: 0] &+= 1
+            inFlightPlans[inFlightKey]?.cancel()
+            inFlightPlans.removeValue(forKey: inFlightKey)
+            inFlightTokens.removeValue(forKey: inFlightKey)
+        } else if let cached = planCache[cacheKey], !cached.isExpired {
+            let cacheSatisfiesRequest = !preferDirectForDSP || cached.candidates.contains(where: { !$0.isHLS })
+            if cacheSatisfiesRequest {
+                let ordered = AudioStreamSelector.orderedCandidates(
+                    cached.candidates,
+                    preferDirectForDSP: preferDirectForDSP
+                )
+                return ResolvedPlaybackPlan(candidates: ordered, durationSeconds: cached.durationSeconds)
+            }
         }
 
-        let attempts: [(profile: InnerTubeClientProfile, label: String, refreshVisitor: Bool)] = [
-            (.visionOS01, "VISIONOS", false),
-            (.visionOS01, "VISIONOS", true),
-            (.visionOS102, "VISIONOS2", false),
-            (.iosProducer, "PRODUCER", false)
+        if !forceRefresh {
+            if let existing = inFlightPlans[inFlightKey] {
+                let plan = try await existing.value
+                let ordered = AudioStreamSelector.orderedCandidates(
+                    plan.candidates,
+                    preferDirectForDSP: preferDirectForDSP
+                )
+                return ResolvedPlaybackPlan(candidates: ordered, durationSeconds: plan.durationSeconds)
+            }
+            if !preferDirectForDSP, let existingDSP = inFlightPlans["\(cacheKey)_dsp"] {
+                let plan = try await existingDSP.value
+                let ordered = AudioStreamSelector.orderedCandidates(
+                    plan.candidates,
+                    preferDirectForDSP: false
+                )
+                return ResolvedPlaybackPlan(candidates: ordered, durationSeconds: plan.durationSeconds)
+            }
+        }
+
+        nextInFlightToken &+= 1
+        let token = nextInFlightToken
+        let startCacheEpoch = cacheEpoch
+        let startKeyEpoch = keyRefreshEpoch[cacheKey] ?? 0
+        let task = Task<ResolvedPlaybackPlan, Error> {
+            try await self.executeResolvePlaybackPlan(
+                videoId: videoId,
+                quality: quality,
+                session: session,
+                forceRefresh: forceRefresh,
+                preferDirectForDSP: preferDirectForDSP,
+                cacheKey: cacheKey,
+                startCacheEpoch: startCacheEpoch,
+                startKeyEpoch: startKeyEpoch
+            )
+        }
+        inFlightPlans[inFlightKey] = task
+        inFlightTokens[inFlightKey] = token
+
+        defer {
+            if inFlightTokens[inFlightKey] == token {
+                inFlightPlans.removeValue(forKey: inFlightKey)
+                inFlightTokens.removeValue(forKey: inFlightKey)
+            }
+        }
+
+        return try await task.value
+    }
+
+    private func executeResolvePlaybackPlan(
+        videoId: String,
+        quality: AudioQuality,
+        session: YTMusicSession?,
+        forceRefresh: Bool,
+        preferDirectForDSP: Bool,
+        cacheKey: String,
+        startCacheEpoch: UInt64,
+        startKeyEpoch: UInt64
+    ) async throws -> ResolvedPlaybackPlan {
+        var attempts: [(profile: InnerTubeClientProfile, label: String, refreshVisitor: Bool, useSession: Bool)] = [
+            (.visionOS01, "VISIONOS", false, false),
+            (.visionOS01, "VISIONOS", true, false),
+            (.ios, "IOS", false, false),
+            (.androidVR, "ANDROID_VR", false, false),
+            (.visionOS102, "VISIONOS2", false, false),
+            (.iosProducer, "PRODUCER", false, false)
         ]
+        if let session, session.isValid {
+            attempts.append((.webRemix, "WEB_REMIX", false, true))
+        }
 
         var collected: [ResolvedAudioStream] = []
         var detectedDuration: Double?
         var lastReason = "Gagal memuat stream audio."
         var triedVisionOSFresh = false
 
+        func isSatisfied(_ items: [ResolvedAudioStream]) -> Bool {
+            preferDirectForDSP ? items.contains(where: { !$0.isHLS }) : !items.isEmpty
+        }
+
         for attempt in attempts {
-            // Skip redundant visitor refresh if the first VISIONOS attempt already succeeded
-            if attempt.refreshVisitor && (!collected.isEmpty || triedVisionOSFresh) {
+            try Task.checkCancellation()
+
+            if attempt.refreshVisitor && (isSatisfied(collected) || triedVisionOSFresh) {
                 continue
             }
             if attempt.refreshVisitor {
                 triedVisionOSFresh = true
-            }
-            // Stop once we have both a verified direct MP4 and an HLS/progressive backup
-            if collected.count >= 2 && collected.contains(where: { !$0.isHLS }) {
-                break
             }
 
             do {
@@ -283,9 +370,11 @@ actor StreamExtractor {
                         "racyCheckOk": true
                     ],
                     profile: attempt.profile,
-                    session: nil,
+                    session: attempt.useSession ? session : nil,
                     forceVisitorRefresh: attempt.refreshVisitor
                 )
+
+                try Task.checkCancellation()
 
                 if let details = json["videoDetails"] as? [String: Any],
                    let lenStr = details["lengthSeconds"] as? String,
@@ -304,30 +393,9 @@ actor StreamExtractor {
                     continue
                 }
 
-                // 1) PRIORITY #1 FOR STREAMING: Verified Audio-only HLS from master hlsManifestUrl
-                // Only appended if master manifest was actually fetched (HTTP 2xx) — never stalls on 403!
-                if let hlsRaw = streamingData["hlsManifestUrl"] as? String,
-                   let masterHLS = URL(string: hlsRaw),
-                   let audioHLS = await resolveAudioOnlyHLS(
-                       masterURL: masterHLS,
-                       quality: quality,
-                       userAgent: attempt.profile.userAgent
-                   ) {
-                    collected.append(
-                        ResolvedAudioStream(
-                            url: audioHLS,
-                            mimeType: "application/x-mpegURL",
-                            bitrate: quality == .dataSaver ? 48_000 : 128_000,
-                            expiresAt: Date().addingTimeInterval(2 * 3600),
-                            userAgent: attempt.profile.userAgent,
-                            isHLS: true,
-                            isProgressiveFallback: false,
-                            clientLabel: "\(attempt.label)-HLS"
-                        )
-                    )
-                }
+                let masterHLS: URL? = (streamingData["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
 
-                // 2) Direct adaptive audio/mp4 (itag 140 / 139 — fallback for streaming & primary for offline M4A download)
+                var bestAdaptive: AudioStreamSelector.AdaptiveFormatCandidate?
                 if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
                     for fmt in adaptive {
                         if detectedDuration == nil,
@@ -350,26 +418,10 @@ actor StreamExtractor {
                             bitrate: fmt["bitrate"] as? Int ?? 0
                         )
                     }
-
-                    if let best = AudioStreamSelector.selectBestCandidate(from: candidates, quality: quality) {
-                        if await verifyDirectStreamReachable(url: best.url, userAgent: attempt.profile.userAgent) {
-                            collected.append(
-                                ResolvedAudioStream(
-                                    url: best.url,
-                                    mimeType: best.mimeType,
-                                    bitrate: best.bitrate,
-                                    expiresAt: AudioStreamSelector.parseExpiryDate(from: best.url),
-                                    userAgent: attempt.profile.userAgent,
-                                    isHLS: false,
-                                    isProgressiveFallback: false,
-                                    clientLabel: attempt.label
-                                )
-                            )
-                        }
-                    }
+                    bestAdaptive = AudioStreamSelector.selectBestCandidate(from: candidates, quality: quality)
                 }
 
-                // 3) Progressive MP4 (itag 18 from IOS_PRODUCER — unlocks Made-for-Kids & restricted songs)
+                var bestProgressive: AudioStreamSelector.AdaptiveFormatCandidate?
                 if let progressive = streamingData["formats"] as? [[String: Any]] {
                     let candidates: [AudioStreamSelector.AdaptiveFormatCandidate] = progressive.compactMap { fmt in
                         guard let rawURL = fmt["url"] as? String,
@@ -384,30 +436,81 @@ actor StreamExtractor {
                             bitrate: fmt["bitrate"] as? Int ?? 128_000
                         )
                     }
+                    bestProgressive = AudioStreamSelector.selectProgressiveMP4(from: candidates)
+                }
 
-                    if let prog = AudioStreamSelector.selectProgressiveMP4(from: candidates) {
-                        if await verifyDirectStreamReachable(url: prog.url, userAgent: attempt.profile.userAgent) {
-                            collected.append(
-                                ResolvedAudioStream(
-                                    url: prog.url,
-                                    mimeType: prog.mimeType,
-                                    bitrate: prog.bitrate,
-                                    expiresAt: AudioStreamSelector.parseExpiryDate(from: prog.url),
-                                    userAgent: attempt.profile.userAgent,
-                                    isHLS: false,
-                                    isProgressiveFallback: true,
-                                    clientLabel: attempt.label
-                                )
+                // Probe HLS, direct adaptive MP4, and progressive MP4 concurrently with early-exit cancellation!
+                let ua = attempt.profile.userAgent
+                let label = attempt.label
+                let capturedAdaptive = bestAdaptive
+                let capturedProgressive = bestProgressive
+
+                let attemptResults: [ResolvedAudioStream] = await withTaskGroup(of: ResolvedAudioStream?.self) { group in
+                    if let masterHLS {
+                        group.addTask {
+                            await self.probeHLSCandidate(
+                                masterURL: masterHLS,
+                                quality: quality,
+                                userAgent: ua,
+                                label: label
                             )
                         }
                     }
+                    if let capturedAdaptive {
+                        group.addTask {
+                            await self.probeAdaptiveCandidate(
+                                capturedAdaptive,
+                                userAgent: ua,
+                                label: label
+                            )
+                        }
+                    }
+                    if let capturedProgressive {
+                        group.addTask {
+                            await self.probeProgressiveCandidate(
+                                capturedProgressive,
+                                userAgent: ua,
+                                label: label
+                            )
+                        }
+                    }
+
+                    var verified: [ResolvedAudioStream] = []
+                    for await result in group {
+                        if let stream = result {
+                            verified.append(stream)
+                            let ready = preferDirectForDSP
+                                ? verified.contains(where: { !$0.isHLS })
+                                : !verified.isEmpty
+                            if ready {
+                                group.cancelAll()
+                                break
+                            }
+                        }
+                    }
+                    return verified
+                }
+
+                collected.append(contentsOf: attemptResults)
+                if isSatisfied(collected) {
+                    break
                 }
             } catch {
+                if error is CancellationError {
+                    throw error
+                }
                 lastReason = error.localizedDescription
             }
         }
 
-        // Deduplicate & order candidates (direct audio/mp4 ahead of HLS when DSP is active)
+        try Task.checkCancellation()
+
+        // Only merge non-expired cached candidates when NOT force-refreshing (never re-inject stale/broken URLs!)
+        if !forceRefresh, let existing = planCache[cacheKey], !existing.isExpired {
+            collected.append(contentsOf: existing.candidates)
+            detectedDuration = detectedDuration ?? existing.durationSeconds
+        }
+
         let uniqueCandidates = AudioStreamSelector.orderedCandidates(
             collected,
             preferDirectForDSP: preferDirectForDSP
@@ -418,13 +521,86 @@ actor StreamExtractor {
         }
 
         let plan = ResolvedPlaybackPlan(candidates: uniqueCandidates, durationSeconds: detectedDuration)
-        planCache[cacheKey] = plan
+        // Guard cache write against clearCache() or a newer forceRefresh superseding this task
+        if !Task.isCancelled,
+           cacheEpoch == startCacheEpoch,
+           (keyRefreshEpoch[cacheKey] ?? 0) == startKeyEpoch {
+            planCache[cacheKey] = plan
+        }
         return plan
+    }
+
+    nonisolated private func probeHLSCandidate(
+        masterURL: URL?,
+        quality: AudioQuality,
+        userAgent: String,
+        label: String
+    ) async -> ResolvedAudioStream? {
+        guard let masterURL,
+              let audioHLS = await resolveAudioOnlyHLS(
+                  masterURL: masterURL,
+                  quality: quality,
+                  userAgent: userAgent
+              ) else {
+            return nil
+        }
+        return ResolvedAudioStream(
+            url: audioHLS,
+            mimeType: "application/x-mpegURL",
+            bitrate: quality == .dataSaver ? 48_000 : 128_000,
+            expiresAt: Date().addingTimeInterval(2 * 3600),
+            userAgent: userAgent,
+            isHLS: true,
+            isProgressiveFallback: false,
+            clientLabel: "\(label)-HLS"
+        )
+    }
+
+    nonisolated private func probeAdaptiveCandidate(
+        _ best: AudioStreamSelector.AdaptiveFormatCandidate?,
+        userAgent: String,
+        label: String
+    ) async -> ResolvedAudioStream? {
+        guard let best,
+              await verifyDirectStreamReachable(url: best.url, userAgent: userAgent) else {
+            return nil
+        }
+        return ResolvedAudioStream(
+            url: best.url,
+            mimeType: best.mimeType,
+            bitrate: best.bitrate,
+            expiresAt: AudioStreamSelector.parseExpiryDate(from: best.url),
+            userAgent: userAgent,
+            isHLS: false,
+            isProgressiveFallback: false,
+            clientLabel: label
+        )
+    }
+
+    nonisolated private func probeProgressiveCandidate(
+        _ prog: AudioStreamSelector.AdaptiveFormatCandidate?,
+        userAgent: String,
+        label: String
+    ) async -> ResolvedAudioStream? {
+        guard let prog,
+              await verifyDirectStreamReachable(url: prog.url, userAgent: userAgent) else {
+            return nil
+        }
+        return ResolvedAudioStream(
+            url: prog.url,
+            mimeType: prog.mimeType,
+            bitrate: prog.bitrate,
+            expiresAt: AudioStreamSelector.parseExpiryDate(from: prog.url),
+            userAgent: userAgent,
+            isHLS: false,
+            isProgressiveFallback: true,
+            clientLabel: label
+        )
     }
 
     /// Fast 2-byte Range probe (`bytes=0-1`) identical to AppleCoreMedia's initial handshake.
     /// Rejects any HTTP 403 / GVS-gated URL immediately before it can freeze AVPlayer.
-    private func verifyDirectStreamReachable(url: URL, userAgent: String) async -> Bool {
+    nonisolated private func verifyDirectStreamReachable(url: URL, userAgent: String) async -> Bool {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -438,7 +614,7 @@ actor StreamExtractor {
         }
     }
 
-    private func resolveAudioOnlyHLS(masterURL: URL, quality: AudioQuality, userAgent: String) async -> URL? {
+    nonisolated private func resolveAudioOnlyHLS(masterURL: URL, quality: AudioQuality, userAgent: String) async -> URL? {
         var req = URLRequest(url: masterURL)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         do {

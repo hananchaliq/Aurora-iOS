@@ -173,8 +173,10 @@ final class YTMusicClient: Sendable {
         let visitorData: String?
         if profile.requiresVisitorData || forceVisitorRefresh {
             visitorData = await VisitorDataStore.shared.ensureVisitorData(forceRefresh: forceVisitorRefresh)
-        } else {
+        } else if profile == .webRemix {
             visitorData = await VisitorDataStore.shared.get()
+        } else {
+            visitorData = nil
         }
 
         var payload = body
@@ -547,38 +549,25 @@ final class YTMusicClient: Sendable {
         preferPopularFamiliarMix: Bool = true,
         session: YTMusicSession?
     ) async throws -> (upNext: [Track], lyricsBrowseId: String?) {
+        _ = preferPopularFamiliarMix
         let resolvedPlaylistId: String
         if let playlistId, !playlistId.isEmpty {
             resolvedPlaylistId = playlistId
         } else {
-            // YouTube Music's official AutoMix Radio playlist (`RDAMVM<videoId>`) keeps vibe coherent!
+            // Pure YouTube Music AutoMix Radio (`RDAMVM<videoId>`) without familiar-bias params
+            // returns genuine seed-matched mood/vibe tracks instead of repetitive frequent songs.
             resolvedPlaylistId = "RDAMVM\(videoId)"
         }
 
-        var body: [String: Any] = [
+        let body: [String: Any] = [
             "videoId": videoId,
             "playlistId": resolvedPlaylistId,
             "enablePersistentPlaylistPanel": true,
             "isAudioOnly": true
         ]
-        if preferPopularFamiliarMix && resolvedPlaylistId.hasPrefix("RDAMVM") {
-            // Official YouTube Music radio tuning param favoring familiar + popular hits
-            body["params"] = "wAEB8gECGAE%3D"
-        }
 
-        if body["params"] != nil {
-            if let json = try? await post(endpoint: "next", body: body, session: session) {
-                let parsed = InnerTubeParser.parseNextResponse(from: json)
-                if !parsed.upNext.isEmpty {
-                    return parsed
-                }
-            }
-            // Fallback cleanly without params if tuned radio params throw HTTP 400 or return empty
-            body.removeValue(forKey: "params")
-        }
-
-        let fallbackJson = try await post(endpoint: "next", body: body, session: session)
-        return InnerTubeParser.parseNextResponse(from: fallbackJson)
+        let json = try await post(endpoint: "next", body: body, session: session)
+        return InnerTubeParser.parseNextResponse(from: json)
     }
 
     func fetchYTMusicPlainLyrics(browseId: String, session: YTMusicSession?) async throws -> String? {

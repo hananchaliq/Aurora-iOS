@@ -243,6 +243,8 @@ struct MetalLiquidDockView: UIViewRepresentable {
             let miniSwipeBucket: Int
             let restingPillPosBucket: Int
             let restingPillOpacityBucket: Int
+            let barOverscrollBucket: Int
+            let barScaleBucket: Int
 
             func differsDiscretely(from other: ForegroundSignature?) -> Bool {
                 guard let other else { return true }
@@ -266,6 +268,8 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 return miniSwipeBucket != other.miniSwipeBucket
                     || restingPillPosBucket != other.restingPillPosBucket
                     || restingPillOpacityBucket != other.restingPillOpacityBucket
+                    || barOverscrollBucket != other.barOverscrollBucket
+                    || barScaleBucket != other.barScaleBucket
             }
         }
 
@@ -640,9 +644,11 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 isMiniPressed: physics.isMiniPlayerPressed,
                 glassConfigVersion: glassConfig.configVersion,
                 safeAreaBottomBucket: Int((safeAreaBottom * 2.0).rounded()),
-                miniSwipeBucket: Int((bridge.miniSwipeOffsetX * 2.0).rounded()),
+                miniSwipeBucket: Int((physics.miniSwipeOffsetX * 2.0).rounded()),
                 restingPillPosBucket: visibleRestPosBucket,
-                restingPillOpacityBucket: restOpacityBucket
+                restingPillOpacityBucket: restOpacityBucket,
+                barOverscrollBucket: Int((physics.barOverscrollX * 2.0).rounded()),
+                barScaleBucket: Int(((physics.barElasticScaleX * physics.barTapScale) * 200.0).rounded())
             )
         }
 
@@ -807,7 +813,7 @@ struct MetalLiquidDockView: UIViewRepresentable {
                 }
             }
 
-            let isLoupeOrMiniDragging = physics.isAnimating || abs(bridge.miniSwipeOffsetX) > 0.5
+            let isLoupeOrMiniDragging = physics.isAnimating || abs(physics.miniSwipeOffsetX) > 0.5
             let isBackdropActive = isLoupeOrMiniDragging || cachedBackdropScrolling || (now < backdropActiveBurstUntil)
 
             // Adaptive display cadence while Loupe is visible: 120Hz during glide, 60Hz during scroll, 20Hz at rest
@@ -926,13 +932,13 @@ struct MetalLiquidDockView: UIViewRepresentable {
                     hasMiniPlayer ? 1.0 : 0.0
                 ),
                 navRect: SIMD4<Float>(
-                    stripW * 0.5,
+                    stripW * 0.5 + Float(physics.barOverscrollX),
                     navCY,
-                    dockW * 0.5,
-                    navHalfH
+                    dockW * 0.5 * Float(physics.barElasticScaleX * physics.barTapScale),
+                    navHalfH * Float(physics.barElasticScaleY * physics.barTapScale)
                 ),
                 miniRect: SIMD4<Float>(
-                    stripW * 0.5 + Float(bridge.miniSwipeOffsetX * 0.3),
+                    stripW * 0.5 + Float(physics.miniSwipeOffsetX * 0.3),
                     miniCY,
                     dockW * 0.5 * miniPressScale,
                     miniHalfH * miniPressScale
