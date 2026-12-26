@@ -55,27 +55,7 @@ struct FullPlayerView: View {
                 VStack(spacing: 0) {
                     topBar(track: track)
 
-                    if let toast = player.shuffleToastMessage {
-                        HStack(spacing: 6) {
-                            Image(systemName: player.shuffleMode == .smart ? "sparkles" : "shuffle")
-                                .font(.caption.weight(.bold))
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(player.shuffleMode == .smart ? .black : .white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(
-                            player.shuffleMode == .smart
-                                ? AnyShapeStyle(LinearGradient(colors: [AuralysTheme.accentMint, AuralysTheme.accentCyan], startPoint: .leading, endPoint: .trailing))
-                                : AnyShapeStyle(AuralysTheme.cardSurfaceElevated),
-                            in: Capsule()
-                        )
-                        .shadow(color: (player.shuffleMode == .smart ? AuralysTheme.accentMint : .black).opacity(0.35), radius: 10)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .padding(.bottom, 6)
-                    } else if let notice = player.sponsorBlockNotice {
+                    if let notice = player.sponsorBlockNotice {
                         Label(notice, systemImage: "forward.end.alt.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.black)

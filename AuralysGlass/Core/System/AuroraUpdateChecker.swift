@@ -17,7 +17,7 @@ struct AuroraReleaseUpdate: Equatable, Sendable {
 @Observable
 @MainActor
 final class AuroraUpdateChecker {
-    static let currentVersion = "1.6.0"
+    static let currentVersion = "1.6.1"
     static let releasesEndpoint = "https://aurora.naan.my.id/api/releases"
 
     private static let lastCheckDefaultsKey = "aurora_update_last_check_ts_v1"
